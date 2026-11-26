@@ -80,14 +80,15 @@ type VerificationResult struct {
 
 // PoWChallenge for server-verified proof of work
 type PoWChallenge struct {
-	ID         string `json:"challengeId"`
-	SiteKey    string `json:"siteKey"`
-	Prefix     string `json:"prefix"`
-	Difficulty int    `json:"difficulty"`
-	Timestamp  int64  `json:"timestamp"`
-	ExpiresAt  int64  `json:"expiresAt"`
-	Nonce      string `json:"nonce"`
-	Sig        string `json:"sig"`
+	ProtocolVersion int    `json:"protocolVersion"`
+	ID              string `json:"challengeId"`
+	SiteKey         string `json:"siteKey"`
+	Prefix          string `json:"prefix"`
+	Difficulty      int    `json:"difficulty"`
+	Timestamp       int64  `json:"timestamp"`
+	ExpiresAt       int64  `json:"expiresAt"`
+	Nonce           string `json:"nonce"`
+	Sig             string `json:"sig"`
 	// MinAgeMs is how old this challenge must be before its solution is
 	// accepted without penalty. Sent to the client, which waits it out, and
 	// covered by Sig so it cannot be lowered on the way back.
@@ -661,6 +662,7 @@ func (e *ScoringEngine) verifyWithHeaders(signals map[string]interface{}, ip, si
 	detections = append(detections, e.detectTouchAuthenticity(signals, userAgent)...)
 	detections = append(detections, e.detectSensorEntropy(signals, userAgent)...)
 	detections = append(detections, e.detectTouchKinematics(signals)...)
+	detections = append(detections, detectCanvasStability(signals)...)
 	detections = append(detections, e.detectFingerprint(signals, ip, siteKey)...)
 	detections = append(detections, e.detectRateAbuse(ip, siteKey)...)
 
@@ -709,7 +711,7 @@ func (e *ScoringEngine) verifyWithHeaders(signals map[string]interface{}, ip, si
 	// in front of us to have computed it honestly, which is weaker, so it is only
 	// consulted when there is no local fingerprint to use.
 	ja4 := nativeJA4
-	if ja4 == "" && headers != nil {
+	if ja4 == "" && peerTrusted && headers != nil {
 		if trustedJA4 := GetTrustedJA4HeaderNames(); len(trustedJA4) > 0 {
 			ja4 = ReadJA4FromHeaders(headers, trustedJA4)
 		}
@@ -729,9 +731,8 @@ func (e *ScoringEngine) verifyWithHeaders(signals map[string]interface{}, ip, si
 	categoryScores := e.calculateCategoryScores(detections)
 	finalScore := applyDispositiveFloor(e.calculateFinalScore(categoryScores), detections)
 	finalScore = applyCorroborationFloor(finalScore, detections)
-	finalScore = applyStealthCDPFloor(finalScore, signals)
 
-	experimental := evaluateExperimental(signals, finalScore, detections, e.experimentalBlocking)
+	experimental := evaluateExperimental(signals, finalScore, detections, e.experimentalBlocking, ja4)
 	experimentalBlocked := e.experimentalBlocking && experimental.WouldBlock && finalScore < 0.5
 	// Determine recommendation
 	var recommendation string
@@ -852,26 +853,28 @@ func (e *ScoringEngine) GeneratePoWChallenge(siteKey, ip string, isDatacenter bo
 	prefix := challengeID + ":" + formatInt64(now) + ":" + formatInt(cost.Difficulty)
 
 	challenge := &PoWChallenge{
-		ID:         challengeID,
-		SiteKey:    siteKey,
-		Prefix:     prefix,
-		Difficulty: cost.Difficulty,
-		Timestamp:  now,
-		ExpiresAt:  expiresAt,
-		Nonce:      nonce,
-		MinAgeMs:   cost.MinAgeMs,
-		IP:         ip,
+		ProtocolVersion: 1,
+		ID:              challengeID,
+		SiteKey:         siteKey,
+		Prefix:          prefix,
+		Difficulty:      cost.Difficulty,
+		Timestamp:       now,
+		ExpiresAt:       expiresAt,
+		Nonce:           nonce,
+		MinAgeMs:        cost.MinAgeMs,
+		IP:              ip,
 	}
 
 	// Sign the challenge
 	sigData, _ := json.Marshal(map[string]interface{}{
-		"id":         challenge.ID,
-		"siteKey":    challenge.SiteKey,
-		"timestamp":  challenge.Timestamp,
-		"expiresAt":  challenge.ExpiresAt,
-		"difficulty": challenge.Difficulty,
-		"prefix":     challenge.Prefix,
-		"minAgeMs":   challenge.MinAgeMs,
+		"protocolVersion": challenge.ProtocolVersion,
+		"id":              challenge.ID,
+		"siteKey":         challenge.SiteKey,
+		"timestamp":       challenge.Timestamp,
+		"expiresAt":       challenge.ExpiresAt,
+		"difficulty":      challenge.Difficulty,
+		"prefix":          challenge.Prefix,
+		"minAgeMs":        challenge.MinAgeMs,
 	})
 	h := hmac.New(sha256.New, []byte(e.secretKey))
 	h.Write(sigData)
@@ -1241,7 +1244,7 @@ func (e *ScoringEngine) detectVisionAI(signals map[string]interface{}) []Detecti
 	// Click-derived fields only exist when a widget was there to click.
 	isWidget := hasWidgetInteraction(signals)
 
-	if totalPoints < 5 && trajectoryLen < 10 && !isTouchUser && !isKeyboardUser {
+	if isWidget && totalPoints < 5 && trajectoryLen < 10 && !isTouchUser && !isKeyboardUser {
 		results = append(results, DetectionResult{
 			Category:   CategoryVisionAI,
 			Score:      0.9,
@@ -1701,17 +1704,11 @@ func (e *ScoringEngine) detectCDP(signals map[string]interface{}) []DetectionRes
 	}
 
 	// cdpRuntime.consoleAttached is collected but not scored: measured on real
-	// visitors it fires in every Chrome and Safari session (no DevTools, no
-	// extensions), so it cannot tell a person from an agent by itself. It is
-	// scored only as part of the measured three-way conjunction below.
-	if stealthCDPCorroborated(signals) {
-		results = append(results, DetectionResult{
-			Category:   CategoryCDP,
-			Score:      0.9,
-			Confidence: 0.9,
-			Reason:     "CDP-driven pointer input corroborated by impossible reaction timing",
-		})
-	}
+	// visitors it fires in ordinary Chrome and Safari sessions. A former rule
+	// combined it with early mouse movement and a low movement-delta ratio, but
+	// issue #212 demonstrated that a person moving the mouse while navigation
+	// completes can produce that entire shape. Ambiguous pointer telemetry must
+	// not create either a detection or an observation.
 
 	cdp := getMap(env, "cdp")
 
@@ -1795,7 +1792,6 @@ func (e *ScoringEngine) detectBehavioral(signals map[string]interface{}) []Detec
 	// Exempt: touch users (mobile) and keyboard-only users (accessibility)
 	totalPoints := getFloat(behavioral, "totalPoints")
 	trajectoryLength := getFloat(behavioral, "trajectoryLength")
-	keyEvents := getFloat(behavioral, "keyEvents")
 	isTouchUsr := isTouchModality(behavioral)
 	isKbdUsr := keyboardOnlyUser(signals, behavioral)
 	isWidget := hasWidgetInteraction(signals)
@@ -1877,17 +1873,6 @@ func (e *ScoringEngine) detectBehavioral(signals map[string]interface{}) []Detec
 			Score:      0.4,
 			Confidence: 0.4,
 			Reason:     "Mouse event rate abnormally low",
-		})
-	}
-
-	// No scroll/keyboard
-	scrollEvents := getFloat(behavioral, "scrollEvents")
-	if scrollEvents == 0 && keyEvents == 0 && interactionTime > 5000 {
-		results = append(results, DetectionResult{
-			Category:   CategoryBehavioral,
-			Score:      0.2,
-			Confidence: 0.2,
-			Reason:     "No scroll or keyboard activity during session",
 		})
 	}
 
@@ -2126,6 +2111,25 @@ func (e *ScoringEngine) detectFingerprint(signals map[string]interface{}, ip, si
 	}
 
 	return results
+}
+
+// detectCanvasStability reports per-read canvas noise as weak fingerprint
+// evidence. Privacy browsers and extensions can intentionally produce the same
+// result for people, so it is neither dispositive nor part of the behavioural
+// corroboration floor. Old clients without a real boolean remain neutral.
+func detectCanvasStability(signals map[string]interface{}) []DetectionResult {
+	canvas := getMap(getMap(signals, "environmental"), "canvasHash")
+	stable, present := canvas["canvasStable"].(bool)
+	if !present || stable {
+		return nil
+	}
+	return []DetectionResult{{
+		Category:   CategoryFingerprint,
+		Score:      0.35,
+		Confidence: 0.4,
+		Reason:     "Canvas readback changed between identical renders",
+		Details:    map[string]interface{}{"signal": "canvas_unstable"},
+	}}
 }
 
 // deviceVerificationsPerMinute caps how many tokens one page instance on one
@@ -2576,40 +2580,8 @@ const (
 	// corroborationEpsilon absorbs the few ulps a noisy-OR product lands from a
 	// round number (0.75×0.8 is 0.3999999999999999, not 0.4), so agreement does
 	// not depend on the order the arithmetic happened to run in.
-	corroborationEpsilon              = 1e-9
-	stealthCDPMinPointerSamples       = 30.0
-	stealthCDPZeroRatioBelow          = 0.05
-	stealthCDPFirstInteractionBelowMS = 250.0
-	stealthCDPFloor                   = 0.8
+	corroborationEpsilon = 1e-9
 )
-
-// stealthCDPCorroborated is the production-safe subset of the experimental
-// pointer observation. Pointer movement alone remains non-blocking: the
-// recorder and some real hardware can produce the same ratio. The conjunction
-// catches 10/10 captured stealth-CDP sessions and 0 supported humans. It is not
-// dispositive; an agent can evade it by waiting 250ms.
-func stealthCDPCorroborated(signals map[string]interface{}) bool {
-	behavioral := getMap(signals, "behavioral")
-	forensics := getMap(behavioral, "inputForensics")
-	temporal := getMap(signals, "temporal")
-	runtime := getMap(getMap(signals, "environmental"), "cdpRuntime")
-	ratio, ratioOK := forensics["pointerMoveZeroRatio"].(float64)
-	first := getFloat(temporal, "pageLoadToFirstInteraction")
-	return behavioral != nil && forensics != nil && ratioOK && !math.IsNaN(ratio) && !math.IsInf(ratio, 0) &&
-		!isTouchModality(behavioral) &&
-		getFloat(forensics, "pointerMoveSamples") >= stealthCDPMinPointerSamples &&
-		getFloat(forensics, "coalescedSamples") >= stealthCDPMinPointerSamples &&
-		ratio >= 0 && ratio < stealthCDPZeroRatioBelow &&
-		getBool(runtime, "consoleAttached") &&
-		first > 0 && first < stealthCDPFirstInteractionBelowMS
-}
-
-func applyStealthCDPFloor(score float64, signals map[string]interface{}) float64 {
-	if stealthCDPCorroborated(signals) {
-		return math.Max(score, stealthCDPFloor)
-	}
-	return score
-}
 
 // behaviouralCategories are the categories a browser trips by how it moves
 // rather than by what it is. A patched binary can hide what it is; it cannot

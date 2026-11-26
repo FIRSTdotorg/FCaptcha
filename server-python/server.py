@@ -21,9 +21,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from collections import defaultdict, OrderedDict
 from admission import AdmissionLimiter
+from canvasstability import canvas_stability_evidence
 from identity import IDENTITY_POLICY, identity_observation
 
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
@@ -52,7 +53,7 @@ from config import signing_secret_from_env
 
 # Keep in sync with server-node/package.json on release. Enforced by
 # server-node/version.test.js, which lists every file carrying the version.
-app = FastAPI(title="FCaptcha", version="1.50.0")
+app = FastAPI(title="FCaptcha", version="1.52.0")
 
 MAX_REQUEST_BODY_BYTES = 64 * 1024
 
@@ -476,6 +477,7 @@ class PoWChallengeStore:
         prefix = f"{challenge_id}:{now}:{difficulty}"
 
         challenge = {
+            "protocolVersion": 1,
             "id": challenge_id,
             "siteKey": site_key,
             "prefix": prefix,
@@ -491,6 +493,7 @@ class PoWChallengeStore:
 
         # Sign the challenge
         sig_data = json.dumps({
+            "protocolVersion": challenge["protocolVersion"],
             "id": challenge_id,
             "siteKey": site_key,
             "timestamp": now,
@@ -508,6 +511,7 @@ class PoWChallengeStore:
             self.challenges[challenge_id] = challenge
 
         return {
+            "protocolVersion": challenge["protocolVersion"],
             "challengeId": challenge_id,
             "prefix": prefix,
             "difficulty": difficulty,
@@ -905,7 +909,7 @@ def detect_vision_ai(signals: Dict) -> List[Detection]:
     # Click-derived fields only exist when a widget was there to click.
     is_widget = has_widget_interaction(signals)
 
-    if total_points < 5 and trajectory < 10 and not is_touch_user and not is_keyboard_user:
+    if is_widget and total_points < 5 and trajectory < 10 and not is_touch_user and not is_keyboard_user:
         detections.append(Detection(
             ThreatCategory.VISION_AI, 0.9, 0.85,
             "No mouse movement detected before click (AI agent pattern)",
@@ -1223,14 +1227,11 @@ def detect_cdp(signals: Dict) -> List[Detection]:
             ))
 
     # cdpRuntime.consoleAttached is collected but not scored: measured on real
-    # visitors it fires in every Chrome and Safari session (no DevTools, no
-    # extensions), so it cannot tell a person from an agent by itself. It is
-    # scored only as part of the measured three-way conjunction below.
-    if stealth_cdp_corroborated(signals):
-        detections.append(Detection(
-            ThreatCategory.CDP, 0.9, 0.9,
-            "CDP-driven pointer input corroborated by impossible reaction timing"
-        ))
+    # visitors it fires in ordinary Chrome and Safari sessions. A former rule
+    # combined it with early mouse movement and a low movement-delta ratio, but
+    # issue #212 demonstrated that a person moving the mouse while navigation
+    # completes can produce that entire shape. Ambiguous pointer telemetry must
+    # not create either a detection or an observation.
 
     if not cdp.get("detected"):
         return detections
@@ -1522,6 +1523,26 @@ def detect_fingerprint(signals: Dict, ip: str, site_key: str) -> List[Detection]
     return detections
 
 
+def detect_canvas_stability(signals: Dict) -> List[Detection]:
+    """Return weak evidence for per-read canvas noise.
+
+    Privacy browsers and extensions can intentionally produce this for people,
+    so it stays in the low-weight fingerprint category and outside the
+    behavioral corroboration floor. Missing or non-boolean old-client values
+    are neutral.
+    """
+    evidence = canvas_stability_evidence(signals)
+    if evidence is None:
+        return []
+    return [Detection(
+        ThreatCategory(evidence["category"]),
+        evidence["score"],
+        evidence["confidence"],
+        evidence["reason"],
+        evidence["details"],
+    )]
+
+
 def detect_rate_abuse(ip: str, site_key: str) -> List[Detection]:
     detections = []
     key = f"{site_key}:{ip}"
@@ -1692,47 +1713,6 @@ CORROBORATION_FLOOR = 0.6
 # 0.3999999999999999, not 0.4), so agreement does not depend on arithmetic order.
 CORROBORATION_EPSILON = 1e-9
 
-# Production enforcement for the captured stealth-CDP class. Pointer movement
-# alone remains observation-only: the recorder and some real hardware can
-# produce the same ratio. The conjunction catches 10/10 captured stealth-CDP
-# sessions and 0 supported humans. It is not dispositive; an agent can evade it
-# by waiting 250ms.
-STEALTH_CDP_MIN_POINTER_SAMPLES = 30
-STEALTH_CDP_ZERO_RATIO_BELOW = 0.05
-STEALTH_CDP_FIRST_INTERACTION_BELOW_MS = 250
-STEALTH_CDP_FLOOR = 0.8
-
-
-def stealth_cdp_corroborated(signals: Dict) -> bool:
-    b = signals.get("behavioral")
-    f = b.get("inputForensics") if isinstance(b, dict) else None
-    temporal = signals.get("temporal")
-    env = signals.get("environmental")
-    runtime = env.get("cdpRuntime") if isinstance(env, dict) else None
-
-    def finite(value):
-        return (isinstance(value, (int, float)) and not isinstance(value, bool)
-                and math.isfinite(value))
-
-    if not isinstance(f, dict) or not isinstance(temporal, dict):
-        return False
-    samples = f.get("pointerMoveSamples")
-    coalesced = f.get("coalescedSamples")
-    ratio = f.get("pointerMoveZeroRatio")
-    first = temporal.get("pageLoadToFirstInteraction")
-    return (
-        not _is_touch_modality(b)
-        and finite(samples) and samples >= STEALTH_CDP_MIN_POINTER_SAMPLES
-        and finite(coalesced) and coalesced >= STEALTH_CDP_MIN_POINTER_SAMPLES
-        and finite(ratio) and 0 <= ratio < STEALTH_CDP_ZERO_RATIO_BELOW
-        and isinstance(runtime, dict) and runtime.get("consoleAttached") is True
-        and finite(first) and 0 < first < STEALTH_CDP_FIRST_INTERACTION_BELOW_MS
-    )
-
-
-def apply_stealth_cdp_floor(score: float, signals: Dict) -> float:
-    return max(score, STEALTH_CDP_FLOOR) if stealth_cdp_corroborated(signals) else score
-
 # Categories a browser trips by how it moves rather than by what it is. A patched
 # binary can hide what it is; it cannot hide that nothing is moving the pointer
 # like a hand.
@@ -1752,31 +1732,6 @@ def apply_corroboration_floor(score: float, detections: List[Detection]) -> floa
     if agreeing >= CORROBORATION_MIN_AGREE:
         return max(score, CORROBORATION_FLOOR)
     return score
-
-
-POINTER_POLICY = "pointer-movement-v1"
-POINTER_MIN_SAMPLES = 30
-POINTER_ZERO_RATIO_BELOW = 0.05
-
-
-def pointer_observation(signals: Dict) -> Dict:
-    """Moves where the pointer position changed but movementX/Y read 0.
-
-    Measured on real mice and trackpads in Chrome, Safari and Firefox, at 1x and
-    2x pixel ratio: 14-38% of moves. Stealth CDP-driven Chrome: 0-3%. Observe
-    only until production traffic shows the rate on hardware the bench never saw.
-    """
-    b = signals.get("behavioral") if isinstance(signals.get("behavioral"), dict) else {}
-    f = b.get("inputForensics") if isinstance(b.get("inputForensics"), dict) else {}
-    samples, ratio = f.get("pointerMoveSamples"), f.get("pointerMoveZeroRatio")
-    is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-    touch = b.get("touchEvents") if is_num(b.get("touchEvents")) else 0
-    known = touch < 3 and is_num(samples) and samples >= POINTER_MIN_SAMPLES and is_num(ratio) and 0 <= ratio <= 1
-    status = "unknown" if not known else "detected" if ratio < POINTER_ZERO_RATIO_BELOW else "clear"
-    return {"mode": "observe", "status": status, "detections": [{
-        "id": "pointer-movement-never-zero",
-        "reason": "Pointer moves always report movement; experimental observation, not proof of automation",
-    }] if status == "detected" else []}
 
 
 def animation_observation(signals: Dict) -> Dict:
@@ -1807,7 +1762,44 @@ def animation_observation(signals: Dict) -> Dict:
     }] if status == "detected" else []}
 
 
-def evaluate_experimental(signals: Dict, production_score: float, detections: List[Detection], blocking: bool = False) -> Dict:
+EXTERNAL_CDP_INPUT_POLICY = "external-cdp-input-shape-v1"
+
+
+def external_cdp_input_observation(signals: Dict) -> Dict:
+    """Observe the complete Browser Harness 0.1.13 form-input shape.
+
+    Components stay non-actionable alone because assistive input, dictation,
+    autofill, password managers, shortcuts, anchor navigation, and
+    reduced-motion interfaces can overlap parts of the shape.
+    """
+    form = signals.get("formAnalysis")
+    behavioral = signals.get("behavioral")
+    typing = form.get("typing") if isinstance(form, dict) else None
+    scroll = behavioral.get("scrollMorphology") if isinstance(behavioral, dict) else None
+    names = (
+        "inputEvents", "inputsWithoutKeys", "inputsWithoutInputType",
+        "selectAllShortcuts", "pasteEvents", "pasteInputs",
+    )
+    if (not isinstance(typing, dict) or not isinstance(scroll, dict)
+            or any(type(typing.get(name)) not in (int, float)
+                   or not math.isfinite(typing[name]) for name in names)
+            or any(type(scroll.get(name)) not in (int, float)
+                   or not math.isfinite(scroll[name]) for name in ("gestures", "instantRatio"))):
+        return {"mode": "observe", "status": "unknown", "detections": []}
+
+    synthetic_fill = (typing["inputEvents"] > 0 and typing["inputsWithoutKeys"] > 0
+                      and typing["inputsWithoutInputType"] > 0 and typing["pasteEvents"] == 0
+                      and typing["pasteInputs"] == 0)
+    select_all = typing["selectAllShortcuts"] > 0
+    repeated_instant_scroll = scroll["gestures"] >= 2 and scroll["instantRatio"] > 0.5
+    status = "detected" if synthetic_fill and select_all and repeated_instant_scroll else "clear"
+    return {"mode": "observe", "status": status, "detections": [{
+        "id": "external-cdp-form-input-shape",
+        "reason": "External-CDP form-input shape; observe only because assistive input, autofill, shortcuts, and navigation can overlap",
+    }] if status == "detected" else []}
+
+
+def evaluate_experimental(signals: Dict, production_score: float, detections: List[Detection], blocking: bool = False, ja4=None) -> Dict:
     """Observe by default: #87's stealth session and a DevTools override can look
     identical. Never merge this evidence into production scoring or state.
     Explicit server configuration can add a separate token gate.
@@ -1836,8 +1828,8 @@ def evaluate_experimental(signals: Dict, production_score: float, detections: Li
         "corroboratingCategories": categories,
         "observations": {
             "animation-consistency-v1": animation_observation(signals),
-            IDENTITY_POLICY: identity_observation(signals),
-            POINTER_POLICY: pointer_observation(signals),
+            IDENTITY_POLICY: identity_observation(signals, ja4),
+            EXTERNAL_CDP_INPUT_POLICY: external_cdp_input_observation(signals),
         },
     }
 
@@ -2004,7 +1996,8 @@ def run_verification(
     peer_trusted: bool = False,
     action: str = "",
     cdata: str = "",
-    widget_interaction: bool = True
+    widget_interaction: bool = True,
+    web_bot_auth: List[Dict[str, Any]] = None,
 ) -> Dict:
     from detection import (
         check_ip_reputation, analyze_headers,
@@ -2013,7 +2006,13 @@ def run_verification(
         analyze_form_interaction, check_declared_ai_agent, analyze_advanced_signals
     )
 
-    detections = []
+    detections = [
+        Detection(
+            ThreatCategory(item["category"]), item["score"], item["confidence"],
+            item["reason"], item.get("details") or {},
+        )
+        for item in (web_bot_auth or [])
+    ]
 
     client_signals_hash = pow_solution.signalsHash if pow_solution else None
     commitment_valid = True
@@ -2128,6 +2127,7 @@ def run_verification(
     detections.extend(detect_touch_authenticity(signals, user_agent))
     detections.extend(detect_sensor_entropy(signals, user_agent))
     detections.extend(detect_touch_kinematics(signals))
+    detections.extend(detect_canvas_stability(signals))
     detections.extend(detect_fingerprint(signals, ip, site_key))
     detections.extend(detect_rate_abuse(ip, site_key))
 
@@ -2160,8 +2160,9 @@ def run_verification(
             ThreatCategory.BOT, d["score"], d["confidence"], d["reason"]
         ))
 
-    # Self-identifying UAs are declared agents. Signature headers are treated
-    # as bot evidence until Python has performed cryptographic verification.
+    # Self-identifying UAs are declared agents. Web Bot Auth is verified at the
+    # HTTP boundary above and injected through web_bot_auth so the signature
+    # base is reconstructed from the real request rather than a header map.
     for d in check_declared_ai_agent(user_agent, headers):
         category = ThreatCategory(d["category"]) if d["category"] in [e.value for e in ThreatCategory] else ThreatCategory.BOT
         detections.append(Detection(
@@ -2198,8 +2199,9 @@ def run_verification(
             ))
 
     # TLS fingerprint (JA4) — trusted reverse-proxy header, un-spoofable by client
+    ja4 = None
     trusted_ja4_headers = get_trusted_ja4_header_names()
-    if headers and trusted_ja4_headers:
+    if peer_trusted and headers and trusted_ja4_headers:
         ja4 = read_ja4_from_headers(headers, trusted_ja4_headers)
         if ja4:
             for d in check_ja4_fingerprint(ja4):
@@ -2221,12 +2223,13 @@ def run_verification(
             ))
 
     category_scores = calculate_category_scores(detections)
-    final_score = apply_stealth_cdp_floor(apply_corroboration_floor(
+    final_score = apply_corroboration_floor(
         apply_dispositive_floor(calculate_final_score(category_scores), detections),
         detections,
-    ), signals)
+    )
 
-    experimental = evaluate_experimental(signals, final_score, detections, EXPERIMENTAL_BLOCKING_ENABLED)
+    experimental = evaluate_experimental(
+        signals, final_score, detections, EXPERIMENTAL_BLOCKING_ENABLED, ja4)
     experimental_blocked = EXPERIMENTAL_BLOCKING_ENABLED and experimental["wouldBlock"] and final_score < 0.5
     if experimental_blocked:
         recommendation = "block"
@@ -2379,6 +2382,25 @@ async def run_stateful(fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
+def web_bot_auth_detections(request: Request) -> List[Dict[str, Any]]:
+    """Verify Web Bot Auth before request data is normalized for detectors."""
+    from webbotauth import request_detections
+
+    raw_headers = [
+        (name.decode("ascii"), value.decode("latin-1"))
+        for name, value in request.scope.get("headers", [])
+    ]
+    host = request.headers.get("host", "")
+    scheme = request.url.scheme
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    if forwarded:
+        scheme = forwarded.split(",", 1)[0].strip().lower()
+    raw_path = request.scope.get("raw_path", b"/").decode("ascii", "surrogateescape")
+    query = request.scope.get("query_string", b"").decode("ascii", "surrogateescape")
+    target = f"{scheme}://{host}{raw_path}" + (f"?{query}" if query else "")
+    return request_detections(request.method, target, raw_headers)
+
+
 def stateful_route(fn):
     @wraps(fn)
     async def route(*args, **kwargs):
@@ -2400,7 +2422,8 @@ def verify(req: VerifyRequest, request: Request):
 
     # Reached by clicking a rendered widget, so the client's click analysis is
     # present and meaningful.
-    result = run_verification(req.signals, ip, req.siteKey, user_agent, headers, ja3_hash, req.powSolution, req.signalsJson, req.powTiming, PROXY_TRUST.peer_trusted(request), req.action, req.cdata, widget_interaction=True)
+    web_bot_auth = web_bot_auth_detections(request)
+    result = run_verification(req.signals, ip, req.siteKey, user_agent, headers, ja3_hash, req.powSolution, req.signalsJson, req.powTiming, PROXY_TRUST.peer_trusted(request), req.action, req.cdata, widget_interaction=True, web_bot_auth=web_bot_auth)
     log_verdict("verify", req.siteKey, result)
     return result
 
@@ -2416,7 +2439,8 @@ def score(req: ScoreRequest, request: Request):
     headers = collect_headers(request)
 
     # Invisible scoring: no widget, so no click analysis in the signals.
-    result = run_verification(req.signals, ip, req.siteKey, user_agent, headers, ja3_hash, req.powSolution, req.signalsJson, req.powTiming, PROXY_TRUST.peer_trusted(request), req.action, req.cdata, widget_interaction=False)
+    web_bot_auth = web_bot_auth_detections(request)
+    result = run_verification(req.signals, ip, req.siteKey, user_agent, headers, ja3_hash, req.powSolution, req.signalsJson, req.powTiming, PROXY_TRUST.peer_trusted(request), req.action, req.cdata, widget_interaction=False, web_bot_auth=web_bot_auth)
     log_verdict("score", req.siteKey, result)
     return {
         "success": result["success"],
@@ -2501,8 +2525,25 @@ app.post("/siteverify")(_siteverify_route)
 
 @app.get("/api/pow/challenge")
 @stateful_route
-def pow_challenge(request: Request, siteKey: str = "default"):
+def pow_challenge(
+    request: Request,
+    response: Response,
+    siteKey: str = "default",
+    protocolVersions: Optional[str] = None,
+):
     from detection import is_datacenter_ip
+
+    offered_versions = ["1"] if protocolVersions is None else [
+        value.strip() for value in protocolVersions.split(",")
+    ]
+    if "1" not in offered_versions:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "unsupported_protocol_version"},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    response.headers["Cache-Control"] = "no-store"
 
     ip = PROXY_TRUST.client_ip(request)
     siteKey = normalize_site_key(siteKey, ip)
@@ -2511,7 +2552,11 @@ def pow_challenge(request: Request, siteKey: str = "default"):
     try:
         challenge = pow_store.generate(siteKey, ip, is_datacenter)
     except Exception:
-        return JSONResponse(status_code=503, content={"error": "state_unavailable"})
+        return JSONResponse(
+            status_code=503,
+            content={"error": "state_unavailable"},
+            headers={"Cache-Control": "no-store"},
+        )
     return challenge
 
 

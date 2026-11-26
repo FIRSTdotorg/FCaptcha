@@ -8,25 +8,46 @@ const { calculateCategoryScores, BEHAVIOURAL_CATEGORIES, CORROBORATION_AGREE_AT,
 // change. An old selector must never silently opt an operator into a new policy.
 const EXPERIMENTAL_POLICY = 'stealth-corroboration-v1';
 const ANIMATION_POLICY = 'animation-consistency-v1';
-const POINTER_POLICY = 'pointer-movement-v1';
-const POINTER_MIN_SAMPLES = 30;
-const POINTER_ZERO_RATIO_BELOW = 0.05;
+const EXTERNAL_CDP_INPUT_POLICY = 'external-cdp-input-shape-v1';
 
-// Moves where the pointer position changed but movementX/Y read 0. Measured on
-// real mice and trackpads in Chrome, Safari and Firefox, at 1x and 2x pixel
-// ratio: 14-38% of moves. Stealth CDP-driven Chrome: 0-3%. Observe only until
-// production traffic shows the rate on hardware the bench never saw.
-function pointerObservation(signals) {
-  const b = signals.behavioral || {};
-  const f = b.inputForensics || {};
-  const samples = f.pointerMoveSamples;
-  const ratio = f.pointerMoveZeroRatio;
-  const known = (b.touchEvents ?? 0) < 3 && Number.isFinite(samples) && samples >= POINTER_MIN_SAMPLES &&
-    Number.isFinite(ratio) && ratio >= 0 && ratio <= 1;
-  const status = !known ? 'unknown' : ratio < POINTER_ZERO_RATIO_BELOW ? 'detected' : 'clear';
+const finite = (value) => typeof value === 'number' && Number.isFinite(value);
+
+/**
+ * Observe the complete Browser Harness 0.1.13 form-input shape.
+ *
+ * None of the components is safe alone. Assistive input, dictation, autofill,
+ * password managers, keyboard shortcuts, anchor navigation, and reduced-motion
+ * interfaces can each overlap one or two of them. The initial paired cohort
+ * separated only when the synthetic fill, select-all, and repeated instant
+ * scrolling occurred together. Even that conjunction remains observation-only
+ * until independent accessibility and machine/profile replication exists.
+ */
+function externalCdpInputObservation(signals) {
+  const typing = signals.formAnalysis?.typing;
+  const scroll = signals.behavioral?.scrollMorphology;
+  const fields = [
+    typing?.inputEvents,
+    typing?.inputsWithoutKeys,
+    typing?.inputsWithoutInputType,
+    typing?.selectAllShortcuts,
+    typing?.pasteEvents,
+    typing?.pasteInputs,
+    scroll?.gestures,
+    scroll?.instantRatio,
+  ];
+  if (!typing || !scroll || !fields.every(finite)) {
+    return { mode: 'observe', status: 'unknown', detections: [] };
+  }
+
+  const syntheticFill = typing.inputEvents > 0 && typing.inputsWithoutKeys > 0 &&
+    typing.inputsWithoutInputType > 0 && typing.pasteEvents === 0 && typing.pasteInputs === 0;
+  const selectAll = typing.selectAllShortcuts > 0;
+  const repeatedInstantScroll = scroll.gestures >= 2 && scroll.instantRatio > 0.5;
+  const status = syntheticFill && selectAll && repeatedInstantScroll ? 'detected' : 'clear';
+
   return { mode: 'observe', status, detections: status === 'detected' ? [{
-    id: 'pointer-movement-never-zero',
-    reason: 'Pointer moves always report movement; experimental observation, not proof of automation',
+    id: 'external-cdp-form-input-shape',
+    reason: 'External-CDP form-input shape; observe only because assistive input, autofill, shortcuts, and navigation can overlap',
   }] : [] };
 }
 
@@ -53,7 +74,7 @@ function animationObservation(signals) {
 // #87's stealth session and a DevTools hardware override can look identical.
 // Never merge these detections into production scoring or state updates. The
 // server's explicit blocking option adds a separate token gate.
-function evaluateExperimental(signals, productionScore, detections, blocking = false) {
+function evaluateExperimental(signals, productionScore, detections, blocking = false, context = {}) {
   const worker = signals.environmental?.workerConsistency;
   const mismatch = worker?.supported === true && worker.consistent === false &&
     Array.isArray(worker.mismatches) && worker.mismatches.includes('hardwareConcurrency');
@@ -75,10 +96,15 @@ function evaluateExperimental(signals, productionScore, detections, blocking = f
     corroboratingCategories,
     observations: {
       [ANIMATION_POLICY]: animationObservation(signals),
-      [IDENTITY_POLICY]: identityObservation(signals),
-      [POINTER_POLICY]: pointerObservation(signals),
+      [IDENTITY_POLICY]: identityObservation(signals, context.ja4),
+      [EXTERNAL_CDP_INPUT_POLICY]: externalCdpInputObservation(signals),
     },
   };
 }
 
-module.exports = { evaluateExperimental, pointerObservation, EXPERIMENTAL_POLICY, POINTER_POLICY };
+module.exports = {
+  evaluateExperimental,
+  EXPERIMENTAL_POLICY,
+  EXTERNAL_CDP_INPUT_POLICY,
+  externalCdpInputObservation,
+};

@@ -14,7 +14,7 @@
     // Keep in sync with server-node/package.json when cutting a release; this
     // string ships to integrators. server-node/version.test.js enforces it
     // across every file that carries the version, and lists them.
-    version: '1.50.0',
+    version: '1.52.0',
     widgets: new Map(),
     serverUrl: '',
     // Site-wide language default. Per-widget `lang` still wins; leaving both
@@ -244,6 +244,14 @@
       this._ptrLastY = null;
       this._ptrMoveSamples = 0;
       this._ptrMoveZero = 0;
+      // Browser-internal actors can emit a synthetic pointer move directly to
+      // a resolved target immediately before mousedown. Keep only compact
+      // timing/coherence summaries for the last few clicks; never coordinates.
+      this._lastPointerMove = null;
+      this._clickPreludes = [];
+      // Global, content-free key timing. Per-field cadence intentionally stays
+      // textarea-only, but fixed-delay browser actuation can target any input.
+      this._typingKeyDowns = [];
     }
 
     // Record any user-input event on a single timeline so the server can spot
@@ -297,6 +305,16 @@
     recordMouseDown(e) {
       const now = performance.now();
       this._markActivity(now);
+      const move = this._lastPointerMove;
+      if (move && move.pointerType === 'mouse' && now >= move.t) {
+        this._clickPreludes.push({
+          delay: now - move.t,
+          distance: Math.hypot(e.clientX - move.x, e.clientY - move.y),
+          coalesced: move.coalesced,
+          zeroMovement: move.zeroMovement
+        });
+        if (this._clickPreludes.length > 32) this._clickPreludes.shift();
+      }
       // Teleport click: mousedown landing far from the last observed mouse
       // position with no intervening movement = injected click (computer-use
       // agents dispatch a click at coordinates without an approach path).
@@ -341,7 +359,11 @@
       const keyId = e.code || e.key;
       if (!keyId || KEY_HOLD_EXCLUDED.has(e.key)) return;
       if (e.type === 'keydown') {
-        if (!e.repeat) this._keyDownAt.set(keyId, now);
+        if (!e.repeat) {
+          this._keyDownAt.set(keyId, now);
+          this._typingKeyDowns.push(now);
+          if (this._typingKeyDowns.length > 200) this._typingKeyDowns.shift();
+        }
       } else if (e.type === 'keyup') {
         const downAt = this._keyDownAt.get(keyId);
         if (downAt === undefined) return;
@@ -379,20 +401,21 @@
       this._markActivity(now);
 
       if (e.type === 'pointermove') {
+        let coalescedCount = 1;
         // Coalesced-events batch size. Only mouse pointers; touch/pen coalesce
         // differently and are scored via their own kinematics.
         if (e.pointerType !== 'touch' && typeof e.getCoalescedEvents === 'function') {
-          let len = 1;
           try {
             const coalesced = e.getCoalescedEvents();
-            len = (coalesced && coalesced.length) ? coalesced.length : 1;
-          } catch (_err) { len = 1; }
+            coalescedCount = (coalesced && coalesced.length) ? coalesced.length : 1;
+          } catch (_err) { coalescedCount = 1; }
           this._coalescedSamples++;
-          if (len <= 1) this._coalescedEmpty++;
-          this._coalescedSum += len;
-          if (len > this._coalescedMax) this._coalescedMax = len;
+          if (coalescedCount <= 1) this._coalescedEmpty++;
+          this._coalescedSum += coalescedCount;
+          if (coalescedCount > this._coalescedMax) this._coalescedMax = coalescedCount;
         }
         // movementX/Y should be nonzero whenever the position actually changed.
+        let zeroMovement = false;
         if (e.pointerType !== 'touch' && this._ptrLastX !== null) {
           const dx = e.clientX - this._ptrLastX;
           const dy = e.clientY - this._ptrLastY;
@@ -400,9 +423,20 @@
             this._ptrMoveSamples++;
             const mx = typeof e.movementX === 'number' ? e.movementX : 0;
             const my = typeof e.movementY === 'number' ? e.movementY : 0;
-            if (mx === 0 && my === 0) this._ptrMoveZero++;
+            if (mx === 0 && my === 0) {
+              this._ptrMoveZero++;
+              zeroMovement = true;
+            }
           }
         }
+        this._lastPointerMove = {
+          x: e.clientX,
+          y: e.clientY,
+          t: now,
+          pointerType: e.pointerType || 'unknown',
+          coalesced: coalescedCount,
+          zeroMovement
+        };
         this._ptrLastX = e.clientX;
         this._ptrLastY = e.clientY;
       }
@@ -537,6 +571,8 @@
         variance = gaps.reduce((acc, g) => acc + (g - mean) * (g - mean), 0) / gaps.length;
       }
       const gapCV = mean > 0 ? Math.sqrt(variance) / mean : 0;
+      const clickPrelude = this._analyzeClickPreludes();
+      const keyTiming = this._analyzeGlobalKeyTiming();
       return {
         coalescedSamples: this._coalescedSamples,
         coalescedEmptyRatio: this._coalescedSamples ? this._coalescedEmpty / this._coalescedSamples : 0,
@@ -548,7 +584,50 @@
         cadenceSilentGaps: silentGaps,
         cadenceGapCV: gapCV,
         cadenceSilentRatio: totalTime > 0 ? silentTime / totalTime : 0,
-        teleportClicks: this._teleportClicks
+        teleportClicks: this._teleportClicks,
+        clickPrelude,
+        keyTiming
+      };
+    }
+
+    _analyzeClickPreludes() {
+      const samples = this._clickPreludes;
+      const singleCoalesced = samples.filter((p) => p.coalesced <= 1).length;
+      const zeroMovement = samples.filter((p) => p.zeroMovement).length;
+      return {
+        version: 1,
+        samples: samples.length,
+        delays: this._summarizeValues(samples.map((p) => p.delay)),
+        distances: this._summarizeValues(samples.map((p) => p.distance)),
+        singleCoalescedRatio: samples.length ? singleCoalesced / samples.length : 0,
+        zeroMovementRatio: samples.length ? zeroMovement / samples.length : 0
+      };
+    }
+
+    _analyzeGlobalKeyTiming() {
+      const intervals = [];
+      for (let i = 1; i < this._typingKeyDowns.length; i++) {
+        intervals.push(this._typingKeyDowns[i] - this._typingKeyDowns[i - 1]);
+      }
+      return {
+        version: 1,
+        keydowns: this._typingKeyDowns.length,
+        intervals: this._summarizeValues(intervals),
+        holds: this._summarizeValues(this.keyHolds)
+      };
+    }
+
+    _summarizeValues(values) {
+      const mean = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+      const variance = values.length
+        ? values.reduce((acc, value) => acc + Math.pow(value - mean, 2), 0) / values.length
+        : 0;
+      return {
+        samples: values.length,
+        mean,
+        variance,
+        min: values.length ? Math.min(...values) : 0,
+        max: values.length ? Math.max(...values) : 0
       };
     }
 
@@ -1795,27 +1874,41 @@
 
     _getCanvasHash() {
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = 200;
-        canvas.height = 50;
-        const ctx = canvas.getContext('2d');
+        // Read the same fixed scene from two fresh canvases. Stock browsers are
+        // deterministic within a page load; anti-fingerprinting tools can add
+        // new noise on each readback. This remains weak evidence because Brave,
+        // resistFingerprinting and privacy extensions can do that for people.
+        const render = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 200;
+          canvas.height = 50;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('2d canvas unavailable');
 
-        ctx.textBaseline = 'top';
-        ctx.font = '14px Arial';
-        ctx.fillStyle = '#f60';
-        ctx.fillRect(125, 1, 62, 20);
-        ctx.fillStyle = '#069';
-        ctx.fillText('FCaptcha', 2, 15);
-        ctx.fillStyle = 'rgba(102, 204, 0, 0.7)';
-        ctx.fillText('FCaptcha', 4, 17);
+          ctx.textBaseline = 'top';
+          ctx.font = '14px Arial';
+          ctx.fillStyle = '#f60';
+          ctx.fillRect(125, 1, 62, 20);
+          ctx.fillStyle = '#069';
+          ctx.fillText('FCaptcha', 2, 15);
+          ctx.fillStyle = 'rgba(102, 204, 0, 0.7)';
+          ctx.fillText('FCaptcha', 4, 17);
+          return canvas.toDataURL();
+        };
 
-        const dataUrl = canvas.toDataURL();
+        const dataUrl = render();
+        const repeatedDataUrl = render();
         let hash = 0;
         for (let i = 0; i < dataUrl.length; i++) {
           hash = ((hash << 5) - hash) + dataUrl.charCodeAt(i);
           hash = hash & hash;
         }
-        return { hash: hash.toString(16), dataLength: dataUrl.length, supported: true };
+        return {
+          hash: hash.toString(16),
+          dataLength: dataUrl.length,
+          supported: true,
+          canvasStable: dataUrl === repeatedDataUrl,
+        };
       } catch (e) {
         return { error: true, supported: false };
       }
@@ -2468,6 +2561,25 @@
   }
 
   // ============================================================
+  // Recoverable proof-of-work failures
+  // ============================================================
+
+  // A proof of work can fail through no fault of the visitor. The challenge is
+  // fetched when the widget loads, and by the time it is submitted the device
+  // may have changed networks (wifi to cellular, IPv4 to IPv6), left the tab
+  // open past expiry, or met a server restart that dropped it. The server then
+  // withholds the token and the visitor sees "Verification failed".
+  //
+  // The client cannot always tell which: /api/score deliberately returns no
+  // detections. So any withheld proof of work gets one retry. A fresh challenge
+  // is issued to, and priced for, the network the visitor is on now, so the
+  // retry costs the visitor a second solve and gives a client nothing it could
+  // not get by asking for a challenge itself.
+  function needsFreshChallenge(result) {
+    return !!result && !result.success && result.reason === 'pow_not_satisfied';
+  }
+
+  // ============================================================
   // SHA-256 Helper (main thread)
   // ============================================================
 
@@ -2591,13 +2703,20 @@
       const serverUrl = this.serverUrl ?? FCaptcha.serverUrl ?? '';
       try {
         this.fetchController = new AbortController();
-        const response = await fetch(`${serverUrl}/api/pow/challenge?siteKey=${encodeURIComponent(siteKey || 'default')}`, {
+        // Protocol negotiation is additive. Older servers ignore the query
+        // parameter and return the original v1 shape; newer servers explicitly
+        // select the highest mutually supported version.
+        const response = await fetch(`${serverUrl}/api/pow/challenge?siteKey=${encodeURIComponent(siteKey || 'default')}&protocolVersions=1`, {
           signal: this.fetchController.signal
         });
         if (!response.ok) {
           throw new Error('FCaptcha challenge unavailable (HTTP ' + response.status + ')');
         }
         const challenge = await response.json();
+        const protocolVersion = challenge.protocolVersion == null ? 1 : Number(challenge.protocolVersion);
+        if (protocolVersion !== 1) {
+          throw new Error('FCaptcha challenge uses an unsupported protocol version');
+        }
         if (generation !== this.generation) throw new Error('Challenge fetch cancelled');
         this.challenge = challenge;
         this.solution = null;
@@ -2617,11 +2736,36 @@
 
     // Whether the held challenge is at or near its expiry. A challenge with no
     // expiry stated is treated as good, since there is nothing to compare.
+    //
+    // expiresAt is on the server's clock. Comparing it with Date.now() meant a
+    // device clock running ~5 minutes fast saw every fresh challenge as
+    // expired, and the widget could never verify. When the issue time is known,
+    // measure the challenge's lifetime (expiresAt - issued) from when it
+    // arrived, which uses the device clock on both sides.
     challengeExpired() {
       const expiresAt = this.challenge && this.challenge.expiresAt;
       if (!expiresAt) return false;
 
+      const issuedAt = this._challengeIssuedAt();
+      if (issuedAt !== null && this.challengeReceivedAt) {
+        return Date.now() >= this.challengeReceivedAt + (expiresAt - issuedAt) - CHALLENGE_REFRESH_MARGIN_MS;
+      }
       return Date.now() >= expiresAt - CHALLENGE_REFRESH_MARGIN_MS;
+    }
+
+    // The server's issue time for the held challenge: an explicit numeric
+    // `timestamp` when the server sends one, else the issue time every server
+    // writes into the signed prefix ("<id>:<issuedAtMs>:<difficulty>"), else
+    // null.
+    _challengeIssuedAt() {
+      const c = this.challenge;
+      if (typeof c.timestamp === 'number' && isFinite(c.timestamp)) return c.timestamp;
+      const parts = typeof c.prefix === 'string' ? c.prefix.split(':') : [];
+      if (parts.length === 3 && /^\d+$/.test(parts[1])) {
+        const issued = Number(parts[1]);
+        if (issued > 0 && issued <= c.expiresAt) return issued;
+      }
+      return null;
     }
 
     // Hold a solved challenge until it is old enough for the server to accept
@@ -3130,45 +3274,52 @@
 
         const formAnalysis = this.formAnalyzer.analyze();
 
-        if (this.destroyed) return;
-        const challenge = await this.powManager.ensureChallenge(this.options.siteKey);
-        if (this.destroyed) return;
+        // Retry once with a fresh challenge when the first could not be
+        // honoured for a reason outside the visitor's control.
+        let result;
+        for (let attempt = 0; ; attempt++) {
+          if (this.destroyed) return;
+          const challenge = await this.powManager.ensureChallenge(this.options.siteKey);
+          if (this.destroyed) return;
 
-        // Step 2: Build signals object (without pow timing)
-        const sensorData = this.sensor.analyze();
-        const signals = {
-          behavioral: { ...behavioralData, ...clickData },
-          environmental: { ...envData, rafConsistency: rafData, ...asyncEnvData, sensor: sensorData },
-          temporal: temporalData,
-          formAnalysis: formAnalysis,
-          meta: {
-            widgetId: this.id,
-            siteKey: this.options.siteKey,
-            challengeNonce: challenge.nonce || null,
-            timestamp: Date.now(),
-            userAgent: navigator.userAgent,
-            screenSize: `${screen.width}x${screen.height}`,
-            viewportSize: `${window.innerWidth}x${window.innerHeight}`,
-            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
-          }
-        };
+          // Step 2: Build signals object (without pow timing)
+          const sensorData = this.sensor.analyze();
+          const signals = {
+            behavioral: { ...behavioralData, ...clickData },
+            environmental: { ...envData, rafConsistency: rafData, ...asyncEnvData, sensor: sensorData },
+            temporal: temporalData,
+            formAnalysis: formAnalysis,
+            meta: {
+              widgetId: this.id,
+              siteKey: this.options.siteKey,
+              challengeNonce: challenge.nonce || null,
+              timestamp: Date.now(),
+              userAgent: navigator.userAgent,
+              screenSize: `${screen.width}x${screen.height}`,
+              viewportSize: `${window.innerWidth}x${window.innerHeight}`,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
+            }
+          };
 
-        // Step 3: Serialize and hash signals for PoW binding
-        const signalsJson = JSON.stringify(signals);
-        const signalsHash = await sha256(signalsJson);
+          // Step 3: Serialize and hash signals for PoW binding
+          const signalsJson = JSON.stringify(signals);
+          const signalsHash = await sha256(signalsJson);
 
-        // Step 4: Solve PoW with signalsHash bound
-        const powSolution = await this.powManager.solveWithSignalsHash(this.options.siteKey, signalsHash, challenge);
+          // Step 4: Solve PoW with signalsHash bound
+          const powSolution = await this.powManager.solveWithSignalsHash(this.options.siteKey, signalsHash, challenge);
 
-        // Step 5: Build powTiming separately (not part of committed signals)
-        const powTiming = {
-          duration: powSolution.duration,
-          iterations: powSolution.iterations,
-          difficulty: powSolution.difficulty
-        };
+          // Step 5: Build powTiming separately (not part of committed signals)
+          const powTiming = {
+            duration: powSolution.duration,
+            iterations: powSolution.iterations,
+            difficulty: powSolution.difficulty
+          };
 
-        // Step 6: Submit with signals, signalsJson, signalsHash, and powTiming
-        const result = await this._verify(signals, powSolution, signalsJson, signalsHash, powTiming);
+          // Step 6: Submit with signals, signalsJson, signalsHash, and powTiming
+          result = await this._verify(signals, powSolution, signalsJson, signalsHash, powTiming);
+          if (attempt === 0 && needsFreshChallenge(result)) continue;
+          break;
+        }
 
         if (result.success) {
           this._showSuccess(result.token);
@@ -3469,49 +3620,55 @@
 
         const formAnalysis = this.formAnalyzer.analyze();
 
-        if (this.destroyed) throw new Error('Session destroyed');
-        const challenge = await this.powManager.ensureChallenge(this.options.siteKey);
-        if (this.destroyed) throw new Error('Session destroyed');
+        // Retry once with a fresh challenge, as the checkbox widget does.
+        let result;
+        for (let attempt = 0; ; attempt++) {
+          if (this.destroyed) throw new Error('Session destroyed');
+          const challenge = await this.powManager.ensureChallenge(this.options.siteKey);
+          if (this.destroyed) throw new Error('Session destroyed');
 
-        // Step 2: Build signals object (without pow timing)
-        const sensorData = this.sensor.analyze();
-        const signals = {
-          behavioral: behavioralData,
-          environmental: { ...envData, rafConsistency: rafData, ...asyncEnvData, sensor: sensorData },
-          temporal: temporalData,
-          formAnalysis: formAnalysis,
-          meta: {
-            sessionId: this.id,
-            siteKey: this.options.siteKey,
-            action,
-            challengeNonce: challenge.nonce || null,
-            timestamp: Date.now(),
-            userAgent: navigator.userAgent,
-            screenSize: `${screen.width}x${screen.height}`,
-            viewportSize: `${window.innerWidth}x${window.innerHeight}`,
-            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-            sessionDuration: Date.now() - this.startTime,
-            invisible: true
-          }
-        };
+          // Step 2: Build signals object (without pow timing)
+          const sensorData = this.sensor.analyze();
+          const signals = {
+            behavioral: behavioralData,
+            environmental: { ...envData, rafConsistency: rafData, ...asyncEnvData, sensor: sensorData },
+            temporal: temporalData,
+            formAnalysis: formAnalysis,
+            meta: {
+              sessionId: this.id,
+              siteKey: this.options.siteKey,
+              action,
+              challengeNonce: challenge.nonce || null,
+              timestamp: Date.now(),
+              userAgent: navigator.userAgent,
+              screenSize: `${screen.width}x${screen.height}`,
+              viewportSize: `${window.innerWidth}x${window.innerHeight}`,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+              sessionDuration: Date.now() - this.startTime,
+              invisible: true
+            }
+          };
 
-        // Step 3: Serialize and hash signals for PoW binding
-        const signalsJson = JSON.stringify(signals);
-        const signalsHash = await sha256(signalsJson);
+          // Step 3: Serialize and hash signals for PoW binding
+          const signalsJson = JSON.stringify(signals);
+          const signalsHash = await sha256(signalsJson);
 
-        // Step 4: Solve PoW with signalsHash bound
-        const powSolution = await this.powManager.solveWithSignalsHash(this.options.siteKey, signalsHash, challenge);
+          // Step 4: Solve PoW with signalsHash bound
+          const powSolution = await this.powManager.solveWithSignalsHash(this.options.siteKey, signalsHash, challenge);
 
-        // Step 5: Build powTiming separately
-        const powTiming = {
-          duration: powSolution.duration,
-          iterations: powSolution.iterations,
-          difficulty: powSolution.difficulty
-        };
+          // Step 5: Build powTiming separately
+          const powTiming = {
+            duration: powSolution.duration,
+            iterations: powSolution.iterations,
+            difficulty: powSolution.difficulty
+          };
 
-        // Step 6: Submit
-        const result = await this._score(signals, action, powSolution, signalsJson, signalsHash, powTiming, cdata);
-        if (this.destroyed) throw new Error('Session destroyed');
+          // Step 6: Submit
+          result = await this._score(signals, action, powSolution, signalsJson, signalsHash, powTiming, cdata);
+          if (this.destroyed) throw new Error('Session destroyed');
+          if (attempt === 0 && needsFreshChallenge(result)) continue;
+          break;
+        }
         this.lastScore = { ...result, timestamp: Date.now() };
         return result;
       } finally {

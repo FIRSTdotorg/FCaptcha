@@ -63,7 +63,7 @@ Production setup (Compose, Helm, Fly.io, building from source, native SDKs) is i
 
 - **It catches AI agents, not just bots.** Vision agents that screenshot and click, and computer-use agents that drive a real browser over CDP, leave input-event traces that FCaptcha scores. [How](#ai-agent-detection)
 - **It replaces Turnstile, reCAPTCHA or hCaptcha by changing a base URL.** It serves the same `siteverify` contract on the same paths.
-- **It runs on your server.** No cookies, no third parties, no phone-home. [COMPLIANCE.md](COMPLIANCE.md) lists every retention window.
+- **It runs on your server.** No cookies, no third parties, no phone-home. [COMPLIANCE.md](COMPLIANCE.md) lists every retention window. An optional [hosted service](https://docs.webdecoy.com/fcaptcha/webdecoy-hosted/) is run by WebDecoy, with its own [data handling](https://docs.webdecoy.com/fcaptcha/webdecoy-hosted/#privacy-and-data-handling).
 - **No puzzle to fail.** Screen-reader, keyboard-only, tremor and elderly personas run against a false-positive budget in CI that fails the build when exceeded.
 - **The algorithm is open.** Every score is itemised with a reason, and every threshold came from [measured browser traces](bench/).
 
@@ -74,7 +74,7 @@ Production setup (Compose, Helm, Fly.io, building from source, native SDKs) is i
 | Self-hosted | Yes | No | No | No | Yes | Yes |
 | Open source | MIT | No | No | No | MIT | AGPL |
 | Image or audio puzzle | Never | Sometimes | Sometimes | Never | Never | Never |
-| Visitor data sent to a third party | No | Google | hCaptcha | Cloudflare | No | No |
+| Visitor data sent to a third party | No, when self-hosted | Google | hCaptcha | Cloudflare | No, when self-hosted | No |
 | Behavioural and environmental bot detection | Yes, open source | Yes, proprietary | Yes, proprietary | Yes, proprietary | Proof of work only[^altcha] | Proof of work only |
 | Turnstile-compatible `siteverify` | Yes | No | No | Yes | No | No |
 
@@ -84,16 +84,24 @@ Production setup (Compose, Helm, Fly.io, building from source, native SDKs) is i
 
 - [Next.js App Router form](examples/nextjs/): checkbox widget, server-side
   verification, and replay/failure tests.
+- [SvelteKit contact form](examples/sveltekit/): self-hosted widget, native form
+  action, and tests for server-side hostname and action checks.
+- [Remix 3 contact form](examples/remix/): `@sdxc/captcha` middleware,
+  self-hosted verification, and hostname/action contract tests.
+- [Better Auth email sign-up](examples/better-auth/): CAPTCHA plugin wiring,
+  server-only verification credentials, and a runnable browser form.
 - [Hono middleware with FCaptcha verification](examples/hono/): browser demo,
   server-side token checks, and replay/failure tests.
 - [Supabase Edge Function with FCaptcha verification](examples/supabase/):
   local browser demo, CORS handling, and single-use token validation.
-
 - [FastAPI application with server-side FCaptcha verification](examples/fastapi/):
   invisible-mode browser form, an async verification dependency, and replay/failure tests.
 - [Node.js contact form](examples/contact-form/): Japanese/English local demo.
 
 ## Integrations
+
+[Setup recipes for Gitea, Django and Flask-WTF](INTEGRATIONS.md) cover paired
+widget/verifier URLs, server-only credentials and the checks performed.
 
 - **Statamic:** the [Captcha addon](https://statamic.com/addons/aryeh-raber/captcha)
   supports FCaptcha from v1.18.0. Install it with
@@ -154,9 +162,11 @@ is in `fcaptcha_score` there.
 
 ### Docker (recommended)
 
-A **prebuilt public image** is available at [`ghcr.io/webdecoy/fcaptcha`](https://github.com/WebDecoy/FCaptcha/pkgs/container/fcaptcha) for **Linux AMD64 and ARM64**. No GitHub login or source build is required. Use `:latest` to try the current image, or pin a release tag (for example, `:1.50.0`) or digest for reproducible deployments.
+A **prebuilt public image** is available at [`ghcr.io/webdecoy/fcaptcha`](https://github.com/WebDecoy/FCaptcha/pkgs/container/fcaptcha) for **Linux AMD64 and ARM64**. No GitHub login or source build is required. Use `:latest` to try the current image, or pin a release tag (for example, `:1.52.0`) or digest for reproducible deployments.
 
-See the [Docker guide](docker/README.md) for local startup, Compose, version pinning, and upgrades.
+See the [Docker guide](docker/README.md) for local startup, Compose, version pinning, and upgrades. If you already run CapRover, [install FCaptcha from One-Click Apps](docker/README.md#deploy-with-caprover). If you run Unraid, [install FCaptcha from Community Apps](https://ca.unraid.net/apps/fcaptcha-1sjnpad0cymf0h).
+
+Using Better Auth? Follow the [runnable email sign-up example](examples/better-auth/) to point its CAPTCHA plugin at FCaptcha.
 
 Quick local start:
 
@@ -254,7 +264,7 @@ Two options, and the tradeoff is real:
 
 <!-- CDN widget: still requires a running FCaptcha API. -->
 <script
-  src="https://cdn.jsdelivr.net/npm/@webdecoy/fcaptcha-client@1.50.0/dist/fcaptcha.min.js"
+  src="https://cdn.jsdelivr.net/npm/@webdecoy/fcaptcha-client@1.52.0/dist/fcaptcha.min.js"
   integrity="sha384-…"
   crossorigin="anonymous"></script>
 ```
@@ -474,9 +484,9 @@ The properties a procurement review asks about, with the evidence behind them in
 | | |
 |---|---|
 | **Cookies** | None. No consent banner needed for FCaptcha |
-| **Third parties** | None. No SaaS, no telemetry, no phone-home, no CDN requirement |
+| **Third parties** | None when self-hosted. No telemetry, no phone-home, no CDN requirement. The optional hosted service by WebDecoy is [documented separately](https://docs.webdecoy.com/fcaptcha/webdecoy-hosted/#privacy-and-data-handling) |
 | **Persistence** | Nothing written to disk. All state in memory, 5 minutes to 1 hour, enumerated |
-| **Data location** | Your server, wherever you run it |
+| **Data location** | Your server, wherever you run it (self-hosted) |
 | **Automated decisions** | Every score itemised with a human-readable reason, so an Article 22 decision can be explained rather than quoted |
 | **Accessibility** | No visual or audio puzzle. WCAG 2.2 AA criteria verified in CI; relevant to the European Accessibility Act |
 | **False positives** | Measured against a labelled human panel on every run, with a per-signal budget that fails the build |
@@ -573,7 +583,11 @@ correlation and should not grow into it.
 - WebDriver / automation framework detection (Selenium, Puppeteer, Playwright, PhantomJS, Nightmare, Watir)
 - **CDP detection** — legacy ChromeDriver/Selenium globals plus a Runtime/DevTools console-attach probe that catches any attached protocol client, even when JS globals are scrubbed
 - Headless browser indicators, plugin/feature checks, UA ↔ platform consistency
-- Canvas / WebGL / Audio fingerprinting (session-scoped only)
+- Canvas / WebGL / Audio fingerprinting (session-scoped only). The client also
+  repeats one fixed canvas render and reports whether both readbacks match;
+  instability is low-confidence `fingerprint` evidence because Brave, Firefox
+  privacy protections, and extensions can deliberately add noise for people.
+  It is not dispositive and cannot participate in the behavioral score floor.
 - **TLS fingerprinting** — JA3 (client-supplied) and JA4. JA4 is computed **natively from the ClientHello** when the Go server terminates TLS itself (`FCAPTCHA_TLS_CERT`/`FCAPTCHA_TLS_KEY`), which no client can assert; behind a terminating proxy it falls back to a trusted header. Only JA4-TLS is implemented — the rest of the JA4 family is licensed non-commercially and cannot ship here
 
 ### Temporal Signals
@@ -591,7 +605,7 @@ correlation and should not grow into it.
 
 ### Declared Agents & Reputation
 - Self-identifying AI-agent user-agents (ClaudeBot, Claude-User, GPTBot, ChatGPT-User, OAI-SearchBot, PerplexityBot, Google-Extended, CCBot, Bytespider, meta-externalagent, Amazonbot, cohere-ai, …)
-- Web Bot Auth (RFC 9421 HTTP Message Signatures) — cryptographic signature verification against the agent's published key directory (verified / forged / unverified), Go + Node
+- Web Bot Auth (RFC 9421 HTTP Message Signatures) — cryptographic signature verification against the agent's published key directory (verified / forged / unverified), Go + Node + Python
 - Local datacenter-range reputation checks; FCaptcha does not perform visitor-derived reverse-DNS lookups
 
 ## AI Agent Detection
@@ -630,7 +644,7 @@ Many legitimate agents and crawlers identify themselves — by user-agent (Claud
 - **forged** (signature fails cryptographic verification) → a contributory bot signal — affirmative evidence of a spoofed identity claim.
 - **unverified** (unreachable/blocked directory, timeout) → fails open to a presence-only signal; a directory it couldn't fetch is never treated as proof of spoofing.
 
-So declared and verified agents get policy handling instead of being treated as attackers, and a bot can't buy leniency just by attaching three unsigned headers. (Go + Node verify cryptographically; the Python server still identifies by header presence.)
+So declared and verified agents get policy handling instead of being treated as attackers, and a bot can't buy leniency just by attaching three unsigned headers. All three servers verify cryptographically; unsupported claims, unknown keys, and unavailable directories remain explicitly unverified.
 
 ## API Reference
 
@@ -768,10 +782,17 @@ observations for access decisions.
 
 `identity-coherence-v1` compares the browser and OS claimed by the User-Agent
 with independently measured WebGL backend, font-set, JavaScript error, math,
-and engine-probe evidence. An engine family is reported only when at least two
-measurements agree; missing, unfamiliar, or conflicting measurements remain
-`unknown`. All browsers on iOS are treated as WebKit, including Chrome and
-Firefox. This observation never changes the production score.
+engine-probe, and trusted JA4 TLS evidence. The TLS axis uses the cipher-set
+component of
+[FoxIO's public Chromium, Firefox, and Safari references](https://github.com/FoxIO-LLC/ja4/blob/f1fea2e2313b5fd57de313fd5882eeacb3bd22ef/ja4plus-mapping.csv)
+rather than exact full-fingerprint matches; extension drift therefore does not change
+the family. Only a natively computed JA4 or a header admitted through both
+`TRUSTED_PROXIES` and `TRUSTED_JA4_HEADERS` reaches the axis. Client-supplied
+JA3 never does. Malformed or unfamiliar cipher-set hashes—including a TLS-
+intercepting proxy—or a browser whose TLS cipher set has changed—remain
+`unknown`, never a mismatch. All browsers on iOS are
+treated as WebKit, including Chrome and Firefox. This observation never changes
+the production score, token issuance, or any blocking selector.
 
 Experimental checks **default to monitoring only** (`experimental.mode: "observe"`).
 To opt into blocking, set
@@ -1140,7 +1161,7 @@ reverse proxy.
 
 ## Contributing
 
-Contributions welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) first. AI-agent detection is built out in phases — declared agents, input-event forensics, Web Bot Auth signature verification, the measurement harness, and typing/scroll/platform-coherence forensics have shipped; hosted-agent environment composites, accessibility-tree honeypots, and cross-session correlation are still open.
+Contributions welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Accessibility commitments, test scope, and barrier-reporting guidance are in [ACCESSIBILITY.md](ACCESSIBILITY.md). AI-agent detection is built out in phases — declared agents, input-event forensics, Web Bot Auth signature verification, the measurement harness, and typing/scroll/platform-coherence forensics have shipped; hosted-agent environment composites, accessibility-tree honeypots, and cross-session correlation are still open.
 
 The most useful contribution right now is **captured traces from real browsers
 driven by real people**. The benchmark corpus is currently scripted personas from
@@ -1161,3 +1182,11 @@ MIT License - use freely, contribute back if you can.
 ---
 
 **Privacy Note**: FCaptcha is designed with privacy in mind. No persistent fingerprinting, no cross-site tracking, no PII collection. All fingerprints are session-scoped and used only for bot detection.
+
+## Nuxt integration
+
+An unreleased Nuxt 4 module is available in [`packages/nuxt`](packages/nuxt). It provides a client-only `<FCaptcha>` component, public runtime defaults, self-hosted script loading and lifecycle cleanup. Follow the source-install instructions there; this package is not yet published to npm.
+
+## Development provenance
+
+FCaptcha uses generative AI assistance for code, tests and documentation. The [public development disclosure](https://github.com/WebDecoy/FCaptcha/discussions/192) explains its scope and how the project's validation should be interpreted.

@@ -49,6 +49,7 @@ class PoWChallengeStore {
     const expiresAt = timestamp + this.expirationMs;
 
     const challengeData = {
+      protocolVersion: 1,
       id: challengeId,
       siteKey,
       timestamp,
@@ -195,11 +196,11 @@ const {
   detectTouchAuthenticity,
   detectSensorEntropy,
   detectTouchKinematics,
+  detectCanvasStability,
   calculateCategoryScores,
   calculateFinalScore,
   applyDispositiveFloor,
   applyCorroborationFloor,
-  applyStealthCDPFloor,
   widgetInstance, deviceRateKey, deviceRateDetection, DEVICE_VERIFICATIONS_PER_MINUTE
 } = require('./engine');
 const { detectInputForensics } = require('./inputforensics');
@@ -271,6 +272,7 @@ class ScoringEngine {
       ...detectTouchAuthenticity(signals, userAgent),
       ...detectSensorEntropy(signals, userAgent),
       ...detectTouchKinematics(signals),
+      ...detectCanvasStability(signals),
       // Stateful detectors stay on the engine, which owns the stores.
       ...this._detectFingerprint(signals, ip, siteKey),
       ...this._detectRateAbuse(ip, siteKey)
@@ -373,10 +375,10 @@ class ScoringEngine {
     }
 
     const categoryScores = calculateCategoryScores(detections, this.weights);
-    const finalScore = applyStealthCDPFloor(applyCorroborationFloor(
+    const finalScore = applyCorroborationFloor(
       applyDispositiveFloor(calculateFinalScore(categoryScores, this.weights), detections),
       detections
-    ), signals);
+    );
 
     const experimental = evaluateExperimental(signals, finalScore, detections, this.experimentalBlocking);
     const experimentalBlocked = this.experimentalBlocking && experimental.wouldBlock && finalScore < 0.5;

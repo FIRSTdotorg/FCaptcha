@@ -9,6 +9,7 @@ import (
 // Change the ID when evidence, thresholds, or scoring semantics change so an
 // existing selector cannot silently opt an operator into a different policy.
 const experimentalPolicy = "stealth-corroboration-v1"
+const externalCDPInputPolicy = "external-cdp-input-shape-v1"
 
 func experimentalBlockingEnabled() bool {
 	return strings.TrimSpace(os.Getenv("FCAPTCHA_EXPERIMENTAL_BLOCKING")) == experimentalPolicy
@@ -31,6 +32,59 @@ type ExperimentalObservation struct {
 	Mode       string                  `json:"mode"`
 	Status     string                  `json:"status"`
 	Detections []ExperimentalDetection `json:"detections"`
+}
+
+func finiteNumber(value interface{}) (float64, bool) {
+	var number float64
+	switch n := value.(type) {
+	case float64:
+		number = n
+	case float32:
+		number = float64(n)
+	case int:
+		number = float64(n)
+	case int64:
+		number = float64(n)
+	default:
+		return 0, false
+	}
+	return number, !math.IsNaN(number) && !math.IsInf(number, 0)
+}
+
+// externalCDPInputObservation observes the complete Browser Harness 0.1.13
+// form-input shape. None of its components is safe alone: assistive input,
+// dictation, autofill, password managers, keyboard shortcuts, anchor
+// navigation, and reduced-motion interfaces can overlap parts of it.
+func externalCDPInputObservation(signals map[string]interface{}) ExperimentalObservation {
+	result := ExperimentalObservation{Mode: "observe", Status: "unknown", Detections: []ExperimentalDetection{}}
+	typing := getMap(getMap(signals, "formAnalysis"), "typing")
+	scroll := getMap(getMap(signals, "behavioral"), "scrollMorphology")
+	inputEvents, inputEventsOK := finiteNumber(typing["inputEvents"])
+	inputsWithoutKeys, inputsWithoutKeysOK := finiteNumber(typing["inputsWithoutKeys"])
+	inputsWithoutInputType, inputsWithoutInputTypeOK := finiteNumber(typing["inputsWithoutInputType"])
+	selectAllShortcuts, selectAllShortcutsOK := finiteNumber(typing["selectAllShortcuts"])
+	pasteEvents, pasteEventsOK := finiteNumber(typing["pasteEvents"])
+	pasteInputs, pasteInputsOK := finiteNumber(typing["pasteInputs"])
+	gestures, gesturesOK := finiteNumber(scroll["gestures"])
+	instantRatio, instantRatioOK := finiteNumber(scroll["instantRatio"])
+	if !(inputEventsOK && inputsWithoutKeysOK && inputsWithoutInputTypeOK && selectAllShortcutsOK &&
+		pasteEventsOK && pasteInputsOK && gesturesOK && instantRatioOK) {
+		return result
+	}
+
+	syntheticFill := inputEvents > 0 && inputsWithoutKeys > 0 && inputsWithoutInputType > 0 &&
+		pasteEvents == 0 && pasteInputs == 0
+	selectAll := selectAllShortcuts > 0
+	repeatedInstantScroll := gestures >= 2 && instantRatio > 0.5
+	result.Status = "clear"
+	if syntheticFill && selectAll && repeatedInstantScroll {
+		result.Status = "detected"
+		result.Detections = append(result.Detections, ExperimentalDetection{
+			ID:     "external-cdp-form-input-shape",
+			Reason: "External-CDP form-input shape; observe only because assistive input, autofill, shortcuts, and navigation can overlap",
+		})
+	}
+	return result
 }
 
 func animationRealm(value interface{}) (bool, bool) {
@@ -94,40 +148,6 @@ func animationObservation(signals map[string]interface{}) ExperimentalObservatio
 	return result
 }
 
-const (
-	pointerPolicy         = "pointer-movement-v1"
-	pointerMinSamples     = 30
-	pointerZeroRatioBelow = 0.05
-)
-
-// pointerObservation counts moves where the pointer position changed but
-// movementX/Y read 0. Measured on real mice and trackpads in Chrome, Safari and
-// Firefox, at 1x and 2x pixel ratio: 14-38% of moves. Stealth CDP-driven
-// Chrome: 0-3%. Observe only until production traffic shows the rate on
-// hardware the bench never saw.
-func pointerObservation(signals map[string]interface{}) ExperimentalObservation {
-	b := getMap(signals, "behavioral")
-	f := getMap(b, "inputForensics")
-	samples, okSamples := f["pointerMoveSamples"].(float64)
-	ratio, okRatio := f["pointerMoveZeroRatio"].(float64)
-	known := getFloat(b, "touchEvents") < 3 && okSamples && samples >= pointerMinSamples &&
-		okRatio && ratio >= 0 && ratio <= 1
-	result := ExperimentalObservation{Mode: "observe", Status: "unknown", Detections: []ExperimentalDetection{}}
-	if !known {
-		return result
-	}
-	if ratio < pointerZeroRatioBelow {
-		result.Status = "detected"
-		result.Detections = append(result.Detections, ExperimentalDetection{
-			ID:     "pointer-movement-never-zero",
-			Reason: "Pointer moves always report movement; experimental observation, not proof of automation",
-		})
-	} else {
-		result.Status = "clear"
-	}
-	return result
-}
-
 type ExperimentalDetection struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
@@ -136,14 +156,14 @@ type ExperimentalDetection struct {
 // evaluateExperimental measures a known-ambiguous hypothesis: #87's stealth
 // session and a DevTools hardware override can look identical. Never merge its
 // evidence into production scoring. Missing/unsupported probes add no evidence.
-func evaluateExperimental(signals map[string]interface{}, productionScore float64, detections []DetectionResult, blocking bool) ExperimentalResult {
+func evaluateExperimental(signals map[string]interface{}, productionScore float64, detections []DetectionResult, blocking bool, ja4 ...string) ExperimentalResult {
 	result := ExperimentalResult{
 		Mode: "observe", Policy: experimentalPolicy, Score: productionScore,
 		Detections: []ExperimentalDetection{}, CorroboratingCategories: []string{},
 		Observations: map[string]ExperimentalObservation{
 			"animation-consistency-v1": animationObservation(signals),
-			identityPolicy:             identityObservation(signals),
-			pointerPolicy:              pointerObservation(signals),
+			identityPolicy:             identityObservation(signals, ja4...),
+			externalCDPInputPolicy:     externalCDPInputObservation(signals),
 		},
 	}
 	if blocking {

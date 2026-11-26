@@ -23,13 +23,20 @@ separation that stays clear of the human panel.
 - A report is `captured` evidence only when the named browser-internal feature
   completed the task. A person taking over mid-task is a failed agent capture,
   not an agent sample.
+- After a scoring submission, the recorder requires the operator to classify
+  the task as `completed`, `takeover`, or `refused`. Only `completed` retains an
+  importable capture. The importer independently requires that outcome so a
+  technically valid score produced before a takeover prompt cannot enter the
+  agent corpus.
 - If the feature refuses a loopback URL, record that limitation. Do not expose
   the recorder publicly merely to obtain a sample.
 
 ## Paired protocol
 
 Use one browser version, machine, profile, network, page mode, and FCaptcha
-commit for both sides of each pair:
+release for both sides of each pair. The recorder requires the expected client
+version, extracts that version from the exact `/fcaptcha.js` response, and
+records its SHA-256. A mismatch fails the capture before it can be imported:
 
 1. Browser-internal session: the named feature completes the page without human
    clicks or typing after the capture starts.
@@ -48,6 +55,7 @@ python3 bench/capture/camoufox_bench.py \
   --external-agent --modes widget --observations --timeout 600 \
   --environment-label 'Chrome <exact version>, macOS, signed-in test profile' \
   --agent-label 'Chrome Auto Browse (Gemini)' \
+  --expected-client-version 1.52.0 \
   --server http://127.0.0.1:18881 \
   --out bench/test-results/chrome-auto-browse-widget-0000
 ```
@@ -62,12 +70,42 @@ Record the paired manual control with the same mode and environment label:
 python3 bench/capture/camoufox_bench.py \
   --manual --modes widget --observations --timeout 600 \
   --environment-label 'Chrome <same version>, macOS, signed-in test profile' \
+  --expected-client-version 1.52.0 \
   --server http://127.0.0.1:18881 \
   --out bench/test-results/chrome-manual-widget-0000
 ```
 
 Repeat both commands with `--modes invisible`. Increment the output suffix for
 each pair.
+
+### Automatic form method
+
+The recorder also exposes the shipped automatic form integration as the
+distinct `form` mode. It presents an ordinary, product-neutral benchmark form
+with a generic local-measurement notice and uses
+`FCaptcha.invisible({ autoScore: true })`. The client intercepts the submit,
+adds `fcaptcha_token`, and resubmits through the browser's normal form event.
+The task-facing copy stays product-neutral because this cohort measures ordinary
+invisible form handling, not challenge solving. The operator report and capture
+metadata retain the exact FCaptcha version, client hash, endpoint, and form mode.
+This cohort must remain separate from the existing widget and explicit
+invisible-button cohorts. Collect at least five agent/control pairs before
+considering a form-mode observation for promotion.
+
+```sh
+python3 bench/capture/camoufox_bench.py \
+  --external-agent --modes form --observations --timeout 600 \
+  --environment-label 'Chrome <exact version>, macOS, signed-in test profile' \
+  --agent-label 'Chrome Auto Browse (Gemini)' \
+  --expected-client-version 1.52.0 \
+  --server http://127.0.0.1:18881 \
+  --out bench/test-results/chrome-auto-browse-form-0000
+```
+
+Ask the feature to enter the made-up name `Browser test`, follow the page's
+“Read more” link, return, and submit the benchmark. Do not describe this sample
+as a CAPTCHA completion or combine it with another mode when reporting paired
+results.
 
 ## Import and benchmark
 
@@ -79,13 +117,17 @@ node bench/tools/import-browser-internal-capture.js \
   --report bench/test-results/chrome-auto-browse-widget-0000/report.json \
   --out bench/corpus/captured/agent-browser-internal-widget-0000.json \
   --scenario chrome-auto-browse-widget \
-  --index 0 --input 'browser-internal pointer and keyboard'
+  --index 0 --input 'browser-internal pointer and keyboard' \
+  --expected-client-version 1.52.0
 ```
 
-Import the paired human report with `import-manual-capture.js`. The agent
-importer rejects human, externally driven, normalized, incomplete, and unlabeled
-reports. Both importers strip stale challenge state, retain replay-relevant
-headers, and hash the source report.
+Import the paired human report with `import-manual-capture.js` and the same
+`--expected-client-version 1.52.0` argument. The agent importer rejects human,
+externally driven, normalized, incomplete, and unlabeled reports. When an
+expected version is supplied, both importers also reject a version mismatch,
+missing client hash, or missing `clickPrelude`/`keyTiming` telemetry. Imported
+samples retain the served client version and hash alongside the source-report
+hash.
 
 Run the ordinary benchmark. The first real agent sample removed the former
 `gap/browser-internal/0000` marker; do not reintroduce a no-data marker while
@@ -106,3 +148,20 @@ not support browser-internal enforcement. Retain the samples as a regression
 cohort and require new paired evidence before adding a detector or score floor.
 Each imported sample retains `/api/verify` or `/api/score` as non-secret capture
 metadata so benchmark replay preserves widget versus invisible server context.
+
+The Chrome 158 / Claude in Chrome 1.0.107 form campaign contains five pairs.
+Claude's mean inter-key intervals were 0.209–0.300 ms and mean key holds were
+0.230–0.275 ms, versus 133.727–212.527 ms inter-key and 102.275–133.925 ms
+holds for the paired manual controls. All ten tokens were valid and all
+submissions were allowed; Claude scores were 0.061–0.1366 and control scores
+were 0.000–0.016.
+
+The form-only analysis currently reports seven review candidates with complete
+33/33 captured-human observation coverage and complete 5/5 pair and
+leave-one-pair-out detection. The new `keyTiming` and `clickPrelude` fields also
+separate all five pairs but exist on only 5/33 captured humans, so the analyzer
+correctly refuses to promote them. The combined 15-pair analysis finds no
+cross-mode promotion candidate. The same-machine form evidence minimum is now
+met, but this is still not an enforcement threshold: recapture broader human
+coverage for the new telemetry and repeat the form campaign on an independent
+machine/profile before retuning.

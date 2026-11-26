@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,10 +11,15 @@ from unittest.mock import patch
 import urllib.request
 
 from camoufox_bench import (
+    CLIENT_VERSION_PATTERN,
+    FORM_FIXTURES,
+    PAGE,
+    accessibility_workflow,
     attach_failed_captures,
     attach_verdict_log,
     capture_server,
     finish_capture,
+    record_operator_outcome,
     summarize,
 )
 
@@ -29,6 +35,108 @@ def sample():
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_accessibility_workflow_requires_pinned_consent_and_isolation(self):
+        args = SimpleNamespace(
+            accessibility_manual=True,
+            manual_workflow='screen-reader-keyboard-selection',
+            input_tool_name='VoiceOver',
+            input_tool_version='macOS 26.1 built-in',
+            input_tool_settings='Quick Nav off; keyboard selection',
+            form_fixture='basic',
+            consent_confirmed=True,
+            isolated_test_context=True,
+        )
+        self.assertEqual(accessibility_workflow(args), {
+            'id': 'screen-reader-keyboard-selection',
+            'fixture': 'basic',
+            'tool': {
+                'name': 'VoiceOver',
+                'version': 'macOS 26.1 built-in',
+                'settings': 'Quick Nav off; keyboard selection',
+            },
+            'consent': 'operator-confirmed',
+            'isolation': 'fresh-test-context-no-personal-data',
+        })
+
+        args.consent_confirmed = False
+        with self.assertRaisesRegex(ValueError, '--consent-confirmed'):
+            accessibility_workflow(args)
+        args.consent_confirmed = True
+        args.manual_workflow = 'Screen reader'
+        with self.assertRaisesRegex(ValueError, 'lowercase hyphenated slug'):
+            accessibility_workflow(args)
+
+    def test_operator_outcome_keeps_only_completion_without_takeover(self):
+        completed = sample()
+        self.assertTrue(record_operator_outcome(completed, 'completed'))
+        self.assertEqual(completed['operatorOutcome'], 'completed')
+        self.assertIn('capture', completed)
+        self.assertNotIn('error', completed)
+
+        takeover = sample()
+        self.assertFalse(record_operator_outcome(takeover, 'takeover'))
+        self.assertEqual(takeover['operatorOutcome'], 'takeover')
+        self.assertNotIn('capture', takeover)
+        self.assertEqual(len(takeover['failedCaptures']), 1)
+        self.assertIn('only completion without takeover', takeover['error'])
+
+        unconfirmed = sample()
+        self.assertFalse(record_operator_outcome(unconfirmed, 'maybe'))
+        self.assertEqual(unconfirmed['operatorOutcome'], 'unconfirmed')
+        self.assertNotIn('capture', unconfirmed)
+
+    def test_form_mode_uses_the_shipped_automatic_form_integration(self):
+        self.assertIn('data-fcaptcha-action="benchmark"', PAGE)
+        self.assertIn("options.mode === 'form'", PAGE)
+        self.assertIn('autoScore:true', PAGE)
+        self.assertIn("new FormData(form).get('fcaptcha_token')", PAGE)
+        self.assertIn('<title>Browser interaction benchmark</title>', PAGE)
+        self.assertIn('Form submissions are measured locally and are not stored.', PAGE)
+        self.assertNotIn('id="form-protection"', PAGE)
+
+    def test_accessibility_form_fixtures_exercise_real_browser_fill_surfaces(self):
+        self.assertIn('autocomplete="name"', FORM_FIXTURES['autofill'])
+        self.assertIn('autocomplete="street-address"', FORM_FIXTURES['autofill'])
+        self.assertIn('autocomplete="username"', FORM_FIXTURES['credentials'])
+        self.assertIn('autocomplete="current-password"', FORM_FIXTURES['credentials'])
+        with capture_server('', 'form', form_fixture='credentials') as (_, url):
+            with urllib.request.urlopen(url) as response:
+                page = response.read().decode()
+        self.assertIn('Fictional test account', page)
+        self.assertNotIn('__FORM_FIELDS__', page)
+
+    def test_client_version_pattern_accepts_source_and_minified_forms(self):
+        self.assertEqual(CLIENT_VERSION_PATTERN.search(b"version: '1.51.4'").group(1), b'1.51.4')
+        self.assertEqual(CLIENT_VERSION_PATTERN.search(b'version:"1.51.4"').group(1), b'1.51.4')
+
+    def test_proxy_records_the_exact_served_client_version_and_hash(self):
+        source = b"window.FCaptcha={version:'1.51.4'}"
+
+        class Backend(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/javascript')
+                self.end_headers()
+                self.wfile.write(source)
+
+        backend = ThreadingHTTPServer(('127.0.0.1', 0), Backend)
+        thread = threading.Thread(target=backend.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with capture_server(f'http://127.0.0.1:{backend.server_port}', 'widget',
+                                expected_client_version='1.51.4') as (server, url):
+                with urllib.request.urlopen(url + 'fcaptcha.js') as response:
+                    self.assertEqual(response.read(), source)
+                self.assertEqual(server.client_version, '1.51.4')
+                self.assertEqual(server.client_sha256, hashlib.sha256(source).hexdigest())
+        finally:
+            backend.shutdown()
+            backend.server_close()
+            thread.join()
+
     def test_observations_are_opt_in_and_separate_from_scoring(self):
         with capture_server('', 'invisible', observations=True) as (server, url):
             def submit():
@@ -134,6 +242,17 @@ class MeasurementTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'valid token'):
                 finish_capture(server, 'test-secret')
         self.assertNotIn('token', record['response'])
+
+    def test_expected_client_version_mismatch_fails_the_capture(self):
+        record = sample()['capture']
+        record.update(httpStatus=200)
+        server = SimpleNamespace(
+            records=[record], backend='http://127.0.0.1:3000', client_ip='192.0.2.1',
+            client_sha256='a' * 64, client_version='1.51.3',
+            expected_client_version='1.51.4',
+        )
+        with self.assertRaisesRegex(RuntimeError, 'Expected FCaptcha client 1.51.4'):
+            finish_capture(server, 'test-secret')
 
     def test_failed_capture_retains_verification_reason_without_token(self):
         record = sample()['capture']

@@ -10,13 +10,20 @@ Run: python test_detection.py
 
 from testkit import TestRegistry
 
-from detection import analyze_headers, check_declared_ai_agent, check_ip_reputation
+from detection import (
+    analyze_headers,
+    analyze_speech_api,
+    analyze_webrtc,
+    check_declared_ai_agent,
+    check_ip_reputation,
+)
 from server import (
     Detection,
     ThreatCategory,
     apply_dispositive_floor,
     calculate_category_scores,
     calculate_final_score,
+    detect_canvas_stability,
     detect_behavioral,
     detect_vision_ai,
     has_widget_interaction,
@@ -26,9 +33,6 @@ from server import (
     apply_corroboration_floor,
     detect_cdp,
     detect_stealth_artifacts,
-    stealth_cdp_corroborated,
-    apply_stealth_cdp_floor,
-    STEALTH_CDP_FLOOR,
     BEHAVIOURAL_CATEGORIES,
     CORROBORATION_AGREE_AT,
     CORROBORATION_FLOOR,
@@ -54,15 +58,13 @@ def suspicious(dets):
 
 
 @test
-def unverified_web_bot_auth_headers_fail_closed():
+def signature_headers_are_not_classified_without_http_layer_verification():
     detections = check_declared_ai_agent("Mozilla/5.0", {
         "signature": "sig1=:ZmFrZQ==:",
         "signature-input": 'sig1=("@authority" "signature-agent")',
         "signature-agent": "https://agent.example/.well-known/http-message-signatures-directory",
     })
-    assert len(detections) == 1
-    assert detections[0]["category"] == "bot"
-    assert detections[0]["details"]["verified"] is False
+    assert detections == []
 
 
 @test
@@ -112,6 +114,24 @@ def x_requested_with_ignores_peer_trust():
         h = {**browser_headers(), "x-requested-with": "XMLHttpRequest"}
         hits = suspicious(analyze_headers(h, peer_trusted))
         assert len(hits) == 1, f"peer_trusted={peer_trusted}: {hits}"
+
+
+@test
+def absence_of_media_devices_and_speech_voices_is_neutral():
+    assert analyze_webrtc({
+        "supported": True,
+        "mediaDevices": {
+            "supported": True,
+            "totalDevices": 0,
+            "audioInputs": 0,
+            "videoInputs": 0,
+        },
+    }) == []
+    assert analyze_speech_api({
+        "supported": True,
+        "totalVoices": 0,
+        "localVoices": 0,
+    }) == []
 
 
 @test
@@ -251,6 +271,13 @@ def invisible_mode_skips_click_derived_checks():
     for reason in CLICK_DERIVED_REASONS:
         assert reason not in invisible_reasons, (reason, invisible_reasons)
 
+    # /api/score has no click target and may execute before any interaction.
+    pointerless = {"behavioral": {}}
+    invisible_reasons = [d.reason for d in detect_vision_ai(set_interaction_mode(pointerless, False))]
+    assert "No mouse movement detected before click (AI agent pattern)" not in invisible_reasons, invisible_reasons
+    widget_reasons = [d.reason for d in detect_vision_ai(set_interaction_mode(pointerless, True))]
+    assert "No mouse movement detected before click (AI agent pattern)" in widget_reasons, widget_reasons
+
 
 @test
 def human_trackpad_does_not_require_overshoot():
@@ -334,6 +361,16 @@ def non_behavioural_categories_do_not_corroborate():
 
 
 @test
+def privacy_ambiguous_canvas_instability_alone_remains_allow():
+    detections = detect_canvas_stability({
+        "environmental": {"canvasHash": {"canvasStable": False}}
+    })
+    score = calculate_final_score(calculate_category_scores(detections))
+    assert abs(score - 0.0112) < 1e-9, score
+    assert detections[0].dispositive is False
+
+
+@test
 def the_floor_never_lowers_a_score():
     assert apply_corroboration_floor(0.95, views({"vision_ai": 0.9, "behavioral": 0.9})) == 0.95
 
@@ -370,13 +407,14 @@ def the_console_attach_probe_is_not_scored():
     assert dets == [], dets
 
 
-def stealth_cdp_signals():
+def issue_212_human_signals():
     return {
         "behavioral": {
             "touchEvents": 0,
             "inputForensics": {
                 "pointerMoveSamples": 30,
                 "coalescedSamples": 30,
+                "coalescedMax": 2,
                 "pointerMoveZeroRatio": 0.049,
             },
         },
@@ -386,32 +424,8 @@ def stealth_cdp_signals():
 
 
 @test
-def captured_stealth_cdp_conjunction_floors_at_the_catch_threshold():
-    signals = stealth_cdp_signals()
-    assert stealth_cdp_corroborated(signals) is True
-    assert apply_stealth_cdp_floor(0.18, signals) == STEALTH_CDP_FLOOR
-    assert apply_stealth_cdp_floor(0.91, signals) == 0.91
-    assert any(
-        d.reason == "CDP-driven pointer input corroborated by impossible reaction timing"
-        for d in detect_cdp(signals)
-    )
-
-
-@test
-def stealth_cdp_enforcement_requires_every_boundary_condition():
-    mutations = [
-        lambda s: s["environmental"]["cdpRuntime"].update(consoleAttached=False),
-        lambda s: s["behavioral"]["inputForensics"].update(pointerMoveSamples=29),
-        lambda s: s["behavioral"]["inputForensics"].update(coalescedSamples=29),
-        lambda s: s["behavioral"]["inputForensics"].update(pointerMoveZeroRatio=0.05),
-        lambda s: s["temporal"].update(pageLoadToFirstInteraction=250),
-        lambda s: s["behavioral"].update(touchEvents=3),
-    ]
-    for mutate in mutations:
-        signals = stealth_cdp_signals()
-        mutate(signals)
-        assert stealth_cdp_corroborated(signals) is False
-        assert apply_stealth_cdp_floor(0.18, signals) == 0.18
+def continuous_human_pointer_movement_from_issue_212_is_not_a_cdp_detection():
+    assert detect_cdp(issue_212_human_signals()) == []
 
 
 @test

@@ -13,6 +13,176 @@ the project uses [Semantic Versioning](https://semver.org/) — with the caveat
 that pre-2.0 it has used minor bumps for behaviour changes that a stricter
 reading would call major. Read the **Breaking** entries rather than the number.
 
+## [Unreleased]
+
+## [1.52.0] — 2026-11-25
+
+### Added
+- Add an observe-only `external-cdp-input-shape-v1` research observation for
+  the complete Browser Harness synthetic-fill, select-all, and repeated instant-
+  scroll conjunction. Accessibility-adjacent partial patterns remain clear.
+- Render the fixed canvas fingerprint scene twice and report whether its
+  readback is stable. An explicit unstable result emits low-confidence
+  `fingerprint` evidence with the `canvas_unstable` detail in Go, Node, and
+  Python; missing older-client telemetry remains neutral.
+- Add a trusted-JA4 TLS-family axis to the observe-only
+  `identity-coherence-v1` observation. It recognizes only FoxIO reference
+  cipher-set hashes for Blink, Gecko, and WebKit; malformed, unfamiliar, or
+  TLS-intercepted fingerprints remain unknown.
+
+This observation does not alter scores, recommendations, tokens, challenge
+cost, state updates, or blocking policy. Independent accessibility and
+machine/profile replication remain required before any scoring proposal.
+
+Canvas instability does change the production score, but contributes only
+`0.0112` by itself, remains `allow`, is not dispositive, and cannot participate
+in the behavioral corroboration floor. Privacy browsers and extensions can
+produce the signal for legitimate visitors, so it must never be treated as a
+standalone automation verdict.
+
+The TLS-family axis is monitoring-only. It does not change production scoring,
+tokens, state, challenge cost, or any existing experimental blocking selector.
+
+### Fixed
+- The widget and `FCaptcha.invisible()` retry once with a fresh challenge when
+  the server withholds a token for the proof of work (`pow_not_satisfied`). A
+  visitor whose device changed networks between loading the page and
+  submitting (wifi to cellular, IPv4 to IPv6) was refused with
+  `challenge_network_mismatch`; an expired or restart-dropped challenge failed
+  the same way. The retry gets a challenge issued to the visitor's current
+  network, so the network binding is unchanged.
+- Scope click-derived missing-movement evidence to widget interactions. An
+  invisible-mode request has no target to approach or click, so missing mouse
+  movement there is neutral instead of producing a Vision AI false positive.
+  The fix is identical in Go, Node.js, and Python.
+- Treat JA4 cipher-set hashes shared by more than one browser family as unknown.
+  Stock Firefox 160 now shares Chromium's historical TCP cipher-set hash, so
+  continuing to label it Blink-only produced an observe-only identity
+  contradiction. Unknown and shared hashes fail open across all three servers.
+
+### Documentation
+- Add runnable SvelteKit and Remix 3 contact-form examples with server-side
+  token verification, expected hostname/action checks, and loopback tests.
+
+This minor release adds one weak production signal and two monitoring-only
+observations. Canvas instability contributes `0.0112` by itself and cannot
+block alone; the CDP and TLS-family observations remain non-scoring. The two
+stock-browser false positives found during validation are fixed before release.
+
+## [1.51.4] — 2026-11-23
+
+### Added
+- Collect bounded, content-free click-prelude and global key-timing summaries
+  for paired browser-internal agent research. The new fields are neutral
+  telemetry: they do not emit a detection, alter a score, or affect a token.
+
+This release adds measurement only. It does not add a detector, observation,
+score floor, or blocking-policy change.
+
+## [1.51.3] — 2026-11-23
+
+### Fixed
+- The widget could never verify on a device whose clock ran about five minutes
+  or more ahead of the server's: it compared the challenge's server-side expiry
+  with the device clock, saw every fresh challenge as expired, and failed with
+  "Challenge changed before solving". It now measures the challenge's lifetime
+  from when it arrived, on the device clock alone.
+- Remove the `pointer-movement-never-zero` observation and the related
+  fast-start stealth-CDP score floor. A real Edge user who continued moving a
+  mouse while the page loaded demonstrated that the complete conjunction could
+  occur during ordinary input, so it is not safe evidence of automation. Raw
+  bounded pointer measurements remain available for future research but no
+  longer emit a detection, observation, or blocking verdict.
+
+This release changes detector and blocking policy by retiring evidence that a
+legitimate-user report proved was not specific to automation. Deployments using
+the Go, Node, or Python server should upgrade.
+
+## [1.51.2] — 2026-11-23
+
+### Added
+- Add deployment and installation documentation for CapRover, Better Auth,
+  Unraid Community Apps, and IceStore, plus Artifact Hub image metadata.
+- Add a project accessibility policy.
+- Add a bounded hosted-deployment smoke mode that validates `/api/verify` and
+  `/api/score` without reporting hosted FPR or TPR figures from correlated
+  regression samples.
+
+### Maintenance
+- Refresh the Go 1.27.4 Alpine build image and `actions/setup-go` to 7.1.0.
+- Update FastAPI to 0.165.0, Pydantic to 2.14.4, python-multipart to 0.0.34,
+  and refresh the hash-locked Python environment.
+- Update the source-only Nuxt module's Vitest dependency to 5.1.1.
+
+There are no scoring, detector-weight, token, proof-of-work primitive, API, or
+blocking-policy changes in this patch release.
+
+## [1.51.1] — 2026-11-20
+
+### Added
+- Add a tested, source-only Nuxt 4 module with an SSR-safe client component,
+  public runtime configuration, script-load lifecycle handling, and explicit
+  server-side verification guidance. The module remains private and is not
+  published to npm in this release.
+
+### Security
+- Override the Nuxt development tree from vulnerable `minimatch` 10.2.6 to
+  patched 11.0.9. The remaining `picomatch` advisory was withdrawn upstream as
+  not being a security issue and is not treated as a vulnerability.
+
+### Maintenance
+- Update the Python image to 3.15.2-slim, raise the FastAPI floor to 0.163.0,
+  and refresh the hash-locked Python environment.
+- Refresh Playwright, jsdom, and Vitest maintenance dependencies used by the
+  browser harness and source-only Nuxt module.
+- Extend the release-version consistency test to cover the Nuxt manifest and
+  lockfile.
+
+There are no scoring, detector-weight, token, proof-of-work primitive, API, or
+blocking-policy changes in this patch release.
+
+## [1.51.0] — 2026-11-17
+
+### Added
+- The widget now advertises its supported challenge-protocol versions and all
+  three servers return the selected `protocolVersion`. Version 1 remains the
+  default for older clients and servers, so mixed-version deployments continue
+  to work during rolling upgrades.
+- Add tested integration recipes for Gitea, Django with `django-recaptcha`, and
+  Flask-WTF with `flask-recaptcha`, including the required browser and backend
+  endpoint changes.
+
+### Security
+- The selected protocol version is covered by the challenge signature, offers
+  with no mutually supported version fail closed, and challenge responses now
+  carry `Cache-Control: no-store` so an intermediary cannot share a one-use
+  challenge between visitors.
+- Document the threat model and staged design for future dynamic browser
+  instrumentation. The proposed design uses a bounded, data-only interpreter;
+  it does not execute server-provided JavaScript and remains observation-only
+  until paired human/agent evidence supports enforcement.
+
+There are no scoring, detector-weight, token, proof-of-work primitive, or
+blocking-policy changes in this release.
+
+## [1.50.1] — 2026-11-16
+
+### Security
+- Upgrade the Hono example to `hono` 4.13.16 and `@hono/node-server`
+  2.1.6, resolving seven upstream advisories reported twice across its manifest
+  and lockfile. The example did not use the affected CSRF, mount, validator,
+  CSS, or WebSocket APIs and binds to loopback, but its direct runtime
+  dependencies are now patched.
+
+### Maintenance
+- Upgrade the Go server's `web-bot-auth` dependency from 0.4.1 to 0.5.1.
+- Raise the Python server's FastAPI floor to 0.162.5 and regenerate the
+  hash-locked environment at that version.
+- Refresh pinned Alpine and Node container digests and the Helm setup action.
+
+There are no FCaptcha API, scoring, detector, token, or configuration changes
+in this patch release.
+
 ## [1.50.0] — 2026-11-11
 
 ### Detection

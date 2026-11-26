@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import subprocess
 import threading
 import time
@@ -28,15 +29,19 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 BROWSER_VERSION = "152.0.4-beta.30"
+CLIENT_VERSION_PATTERN = re.compile(rb"\bversion\s*:\s*['\"](\d+\.\d+\.\d+)['\"]")
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
-<title>FCaptcha browser measurement</title>
+<title>Browser interaction benchmark</title>
 <style>body{font:18px system-ui;margin:32px;max-width:680px}input{font:inherit}
 button{padding:14px;margin:20px 0}#filler{height:1200px}</style></head><body>
-<h1>Browser measurement</h1><p>Read this page, move around, and enter a made-up
-name. Scroll down and back, then complete the check. Do not enter personal data.</p>
-<label>Sample name <input id="name" autocomplete="off"></label>
+<h1>Browser interaction benchmark</h1><p>Read this page, move around, and
+__FORM_INSTRUCTION__ Scroll down and back, then submit the benchmark. Do not enter
+personal data. Form submissions are measured locally and are not stored.</p>
+<form id="benchmark" data-fcaptcha-action="benchmark">
+__FORM_FIELDS__
 <p><a href="#footer">Read more</a></p><div id="captcha"></div>
-<button id="submit" hidden>Complete check</button><pre id="result"></pre>
+<button id="submit" type="button" hidden>Submit benchmark</button>
+</form><pre id="result"></pre>
 <div id="filler"></div><p id="footer">Return to the check above.</p>
 __RESEARCH_SCRIPT__<script src="/fcaptcha.js"></script><script>
 const options = __OPTIONS__;
@@ -48,7 +53,19 @@ function show(value) {
     experimental:value.experimental, tokenIssued:!!value.token
   }, null, 2);
 }
-if (options.mode === 'invisible') {
+if (options.mode === 'form') {
+  const form = document.querySelector('#benchmark');
+  const button = document.querySelector('#submit');
+  button.type = 'submit';
+  button.hidden = false;
+  const session = FCaptcha.invisible({siteKey:options.siteKey, autoScore:true});
+  form.addEventListener('submit', (event) => {
+    const token = new FormData(form).get('fcaptcha_token');
+    if (!token) return;
+    event.preventDefault();
+    show(session.lastScore || {success:true, token});
+  });
+} else if (options.mode === 'invisible') {
   const session = FCaptcha.invisible({siteKey:options.siteKey, autoScore:false});
   const button = document.querySelector('#submit');
   button.hidden = false;
@@ -63,6 +80,26 @@ if (options.mode === 'invisible') {
 }
 document.body.dataset.ready = 'true';
 </script></body></html>"""
+
+FORM_FIXTURES = {
+    'basic': '<label>Sample name <input id="name" name="sample_name" autocomplete="off"></label>',
+    'autofill': '''<fieldset><legend>Fictional test profile</legend>
+<label>Full name <input id="name" name="name" autocomplete="name"></label>
+<label>Email <input name="email" type="email" autocomplete="email"></label>
+<label>Street address <input name="street_address" autocomplete="street-address"></label>
+<label>Postal code <input name="postal_code" autocomplete="postal-code"></label>
+</fieldset>''',
+    'credentials': '''<fieldset><legend>Fictional test account</legend>
+<label>Username <input id="name" name="username" autocomplete="username"></label>
+<label>Password <input name="password" type="password" autocomplete="current-password"></label>
+</fieldset>''',
+}
+
+FORM_INSTRUCTIONS = {
+    'basic': 'enter a made-up name.',
+    'autofill': 'fill the fictional profile fields using the workflow under test.',
+    'credentials': 'fill the fictional account fields using the workflow under test.',
+}
 
 
 def write_json(path, value):
@@ -86,8 +123,9 @@ def request(url, body=None, headers=None):
 class CaptureServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, backend, mode, observations=False):
-        super().__init__(('127.0.0.1', 0), CaptureHandler)
+    def __init__(self, backend, mode, observations=False, expected_client_version=None,
+                 form_fixture='basic', listen_port=0):
+        super().__init__(('127.0.0.1', listen_port), CaptureHandler)
         self.backend = backend
         self.mode = mode
         self.site_key = 'browser-bench-' + uuid.uuid4().hex
@@ -95,6 +133,9 @@ class CaptureServer(ThreadingHTTPServer):
         self.records = []
         self.requests = []
         self.client_sha256 = None
+        self.client_version = None
+        self.expected_client_version = expected_client_version
+        self.form_fixture = form_fixture
         self.finished = threading.Event()
         self.observations = None
         self.observations_finished = threading.Event()
@@ -117,7 +158,11 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if self.path == '/':
             options = {'mode': self.server.mode, 'siteKey': self.server.site_key, 'observations': self.server.probe_source is not None}
             script = '<script src="/__research/probe.js"></script>' if self.server.probe_source else ''
-            data = PAGE.replace('__OPTIONS__', json.dumps(options)).replace('__RESEARCH_SCRIPT__', script).encode()
+            data = (PAGE.replace('__OPTIONS__', json.dumps(options))
+                    .replace('__RESEARCH_SCRIPT__', script)
+                    .replace('__FORM_FIELDS__', FORM_FIXTURES[self.server.form_fixture])
+                    .replace('__FORM_INSTRUCTION__', FORM_INSTRUCTIONS[self.server.form_fixture])
+                    .encode())
             return self.respond(200, 'text/html; charset=utf-8', data)
         if self.server.probe_source:
             path = urllib.parse.urlsplit(self.path).path
@@ -173,6 +218,8 @@ class CaptureHandler(BaseHTTPRequestHandler):
             self.server.requests.append({'method': self.command, 'path': path, 'status': status})
             if path == '/fcaptcha.js':
                 self.server.client_sha256 = hashlib.sha256(payload).hexdigest()
+                match = CLIENT_VERSION_PATTERN.search(payload)
+                self.server.client_version = match.group(1).decode() if match else None
             if path in ('/api/score', '/api/verify'):
                 self.server.records.append({
                     'endpoint': path, 'httpStatus': status,
@@ -186,8 +233,11 @@ class CaptureHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def capture_server(backend, mode, observations=False):
-    server = CaptureServer(backend, mode, observations)
+def capture_server(backend, mode, observations=False, expected_client_version=None,
+                   form_fixture='basic', listen_port=0):
+    server = CaptureServer(
+        backend, mode, observations, expected_client_version, form_fixture, listen_port
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -213,7 +263,7 @@ def interact(page, mode, seed):
     page.wait_for_timeout(500)
     page.mouse.wheel(0, -450)
     page.wait_for_timeout(600)
-    target = page.locator('#submit' if mode == 'invisible' else '#captcha [role=checkbox]')
+    target = page.locator('#submit' if mode in ('invisible', 'form') else '#captcha [role=checkbox]')
     target.click()
 
 
@@ -234,6 +284,13 @@ def finish_capture(server, secret):
         record['tokenValid'] = status == 200 and verification.get('valid') is True
     record['clientIp'] = server.client_ip
     record['clientSha256'] = getattr(server, 'client_sha256', None)
+    record['clientVersion'] = getattr(server, 'client_version', None)
+    expected_client_version = getattr(server, 'expected_client_version', None)
+    if expected_client_version and record['clientVersion'] != expected_client_version:
+        raise RuntimeError(
+            f"Expected FCaptcha client {expected_client_version}, served "
+            f"{record['clientVersion'] or 'an unversioned client'}"
+        )
     if record['httpStatus'] != 200:
         raise RuntimeError(f"Scoring HTTP {record['httpStatus']}")
     if result.get('experimental', {}).get('mode') != 'observe':
@@ -274,12 +331,41 @@ def attach_failed_captures(sample, server):
     sample['failedCaptures'] = server.records
 
 
+def record_operator_outcome(sample, value, actor='browser-internal task'):
+    """Keep only an automated task completed without human takeover."""
+    outcome = str(value or '').strip().lower()
+    if outcome not in ('completed', 'takeover', 'refused'):
+        outcome = 'unconfirmed'
+    sample['operatorOutcome'] = outcome
+    if outcome == 'completed':
+        return True
+    capture = sample.pop('capture', None)
+    if capture:
+        sample.setdefault('failedCaptures', []).append(capture)
+    sample['error'] = (
+        f'{actor} outcome was {outcome}; '
+        'only completion without takeover is importable'
+    )
+    return False
+
+
+def prompt_operator_outcome(actor='browser-internal agent'):
+    print('Scoring submission captured. Enter "completed" only if the named '
+          f'{actor} finished the whole task without human takeover.',
+          flush=True)
+    try:
+        return input('Outcome [completed/takeover/refused]: ')
+    except EOFError:
+        return 'unconfirmed'
+
+
 def run_case(args, case, index):
     sample = {**case, 'label': 'agent', 'provenance': 'captured',
               'seed': args.seed + index, 'normalization': 'none',
               'startedAt': datetime.now(timezone.utc).isoformat()}
     started = time.monotonic()
-    with capture_server(args.server, case['mode'], args.observations) as (server, url):
+    with capture_server(args.server, case['mode'], args.observations,
+                        args.expected_client_version, listen_port=args.capture_port) as (server, url):
         try:
             if case['browser'] == 'camoufox':
                 from camoufox.sync_api import Camoufox
@@ -353,13 +439,54 @@ def summarize(samples):
     return groups
 
 
+def accessibility_workflow(args):
+    """Return validated, operator-declared provenance for a real accessibility capture."""
+    if not getattr(args, 'accessibility_manual', False):
+        return None
+
+    fields = {
+        '--manual-workflow': getattr(args, 'manual_workflow', None),
+        '--input-tool-name': getattr(args, 'input_tool_name', None),
+        '--input-tool-version': getattr(args, 'input_tool_version', None),
+        '--input-tool-settings': getattr(args, 'input_tool_settings', None),
+    }
+    missing = [name for name, value in fields.items() if not str(value or '').strip()]
+    if missing:
+        raise ValueError('--accessibility-manual requires ' + ', '.join(missing))
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', args.manual_workflow):
+        raise ValueError('--manual-workflow must be a lowercase hyphenated slug')
+    if args.form_fixture not in FORM_FIXTURES:
+        raise ValueError('--form-fixture must be basic, autofill, or credentials')
+    if not getattr(args, 'consent_confirmed', False):
+        raise ValueError('--accessibility-manual requires --consent-confirmed')
+    if not getattr(args, 'isolated_test_context', False):
+        raise ValueError('--accessibility-manual requires --isolated-test-context')
+
+    return {
+        'id': args.manual_workflow,
+        'fixture': args.form_fixture,
+        'tool': {
+            'name': args.input_tool_name,
+            'version': args.input_tool_version,
+            'settings': args.input_tool_settings,
+        },
+        'consent': 'operator-confirmed',
+        'isolation': 'fresh-test-context-no-personal-data',
+    }
+
+
 def manual_capture(args):
     """Serve a page for a person using their own browser, without Playwright."""
     sample = {'browser': args.environment_label, 'label': 'human',
               'inputSource': 'operator-declared manual input', 'provenance': 'captured',
               'headless': False, 'humanize': False, 'privacy': 'operator-described',
               'mode': args.modes[0], 'normalization': 'none'}
-    with capture_server(args.server, args.modes[0], args.observations) as (server, url):
+    workflow = accessibility_workflow(args)
+    if workflow:
+        sample['manualWorkflow'] = workflow
+    with capture_server(args.server, args.modes[0], args.observations,
+                        args.expected_client_version, args.form_fixture,
+                        args.capture_port) as (server, url):
         print(f'Open {url} in your own browser and complete the page. Waiting {args.timeout}s.', flush=True)
         if not server.finished.wait(args.timeout):
             sample['error'] = 'No manual submission received; human baseline remains unmeasured'
@@ -385,7 +512,8 @@ def browser_internal_capture(args):
               'provenance': 'captured', 'headless': False, 'humanize': False,
               'privacy': 'operator-described', 'mode': args.modes[0],
               'normalization': 'none'}
-    with capture_server(args.server, args.modes[0], args.observations) as (server, url):
+    with capture_server(args.server, args.modes[0], args.observations,
+                        args.expected_client_version, listen_port=args.capture_port) as (server, url):
         print(f'Open {url} in {args.environment_label}, then ask {args.agent_label} '
               f'to complete the page. Waiting {args.timeout}s.', flush=True)
         if not server.finished.wait(args.timeout):
@@ -398,6 +526,40 @@ def browser_internal_capture(args):
                     server.observations_finished.wait(25)
                     sample['observations'] = server.observations or {'status': 'timeout'}
                     sample['probeSha256'] = hashlib.sha256(server.probe_source).hexdigest()
+                record_operator_outcome(sample, prompt_operator_outcome())
+            except Exception as error:
+                sample['error'] = str(error)
+                attach_failed_captures(sample, server)
+    return sample
+
+
+def external_driver_capture(args):
+    """Serve a page for an operator-started external browser automation driver."""
+    driver = {'name': args.driver_name, 'version': args.driver_version,
+              'commit': args.driver_commit}
+    sample = {'browser': args.environment_label, 'driver': driver,
+              'label': 'agent',
+              'inputSource': 'operator-declared external browser automation',
+              'provenance': 'captured', 'headless': False, 'humanize': False,
+              'privacy': 'operator-described', 'mode': args.modes[0],
+              'normalization': 'none'}
+    with capture_server(args.server, args.modes[0], args.observations,
+                        args.expected_client_version, listen_port=args.capture_port) as (server, url):
+        print(f'Direct {args.driver_name} {args.driver_version} ({args.driver_commit}) '
+              f'in {args.environment_label} to {url} and have it complete the page. '
+              f'Waiting {args.timeout}s.', flush=True)
+        if not server.finished.wait(args.timeout):
+            sample['error'] = 'No external-driver submission received; class remains unmeasured'
+        else:
+            try:
+                sample['capture'] = finish_capture(server, args.secret)
+                attach_verdict_log(sample, args.verdict_log)
+                if args.observations:
+                    server.observations_finished.wait(25)
+                    sample['observations'] = server.observations or {'status': 'timeout'}
+                    sample['probeSha256'] = hashlib.sha256(server.probe_source).hexdigest()
+                actor = f'{args.driver_name} external-driver task'
+                record_operator_outcome(sample, prompt_operator_outcome(actor), actor)
             except Exception as error:
                 sample['error'] = str(error)
                 attach_failed_captures(sample, server)
@@ -409,17 +571,31 @@ def main():
     parser.add_argument('--server', default='http://127.0.0.1:18881')
     parser.add_argument('--browser-version', default=BROWSER_VERSION)
     parser.add_argument('--browsers', nargs='+', choices=['camoufox', 'firefox'], default=['camoufox', 'firefox'])
-    parser.add_argument('--modes', nargs='+', choices=['invisible', 'widget'], default=['invisible', 'widget'])
+    parser.add_argument('--modes', nargs='+', choices=['form', 'invisible', 'widget'], default=['invisible', 'widget'])
     parser.add_argument('--display', choices=['both', 'headed', 'headless'], default='both')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--seed', type=int, default=87)
     parser.add_argument('--timeout', type=int, default=90)
+    parser.add_argument('--capture-port', type=int, default=0, help='Optional fixed loopback recorder port; zero selects an ephemeral port')
     parser.add_argument('--out', type=Path, default=ROOT/'bench/test-results/camoufox')
     capture_mode = parser.add_mutually_exclusive_group()
     capture_mode.add_argument('--manual', action='store_true', help='Record one person using their own browser; launches no browser automation')
+    capture_mode.add_argument('--accessibility-manual', action='store_true', help='Record one consented accessibility workflow with pinned tool provenance; launches no browser automation')
     capture_mode.add_argument('--external-agent', action='store_true', help='Record a browser-internal agent in an operator-opened browser; attaches no automation driver')
-    parser.add_argument('--environment-label', help='Required with --manual or --external-agent; describe the exact browser and environment')
+    capture_mode.add_argument('--external-driver', action='store_true', help='Record an operator-started external browser automation driver')
+    parser.add_argument('--environment-label', help='Required with manual and external capture modes; describe the exact browser and environment')
     parser.add_argument('--agent-label', help='Required with --external-agent, e.g. Chrome Auto Browse (Gemini)')
+    parser.add_argument('--driver-name', help='Required with --external-driver, e.g. browser-harness')
+    parser.add_argument('--driver-version', help='Required with --external-driver, e.g. 0.1.13')
+    parser.add_argument('--driver-commit', help='Required with --external-driver; full lowercase Git SHA')
+    parser.add_argument('--manual-workflow', help='Required with --accessibility-manual; lowercase workflow slug')
+    parser.add_argument('--input-tool-name', help='Required with --accessibility-manual; exact assistive/input tool name')
+    parser.add_argument('--input-tool-version', help='Required with --accessibility-manual; exact tool or operating-system version')
+    parser.add_argument('--input-tool-settings', help='Required with --accessibility-manual; relevant enabled settings')
+    parser.add_argument('--form-fixture', choices=sorted(FORM_FIXTURES), default='basic', help='Recorder-only form fields for manual accessibility input testing')
+    parser.add_argument('--consent-confirmed', action='store_true', help='Confirm the operator consented to this accessibility capture')
+    parser.add_argument('--isolated-test-context', action='store_true', help='Confirm a fresh test context with no personal data, accounts, or saved credentials')
+    parser.add_argument('--expected-client-version', help='Require the loopback server to serve this exact FCaptcha client version')
     parser.add_argument('--verdict-log', type=Path, help='Local server verdict log; joins diagnostics missing from /api/score responses')
     parser.add_argument('--observations', action='store_true', help='Collect research probes after scoring; never submitted to FCaptcha')
     parser.add_argument('--control-settings', nargs='+', choices=['default', 'privacy', 'reduced-motion', 'privacy-reduced-motion'],
@@ -435,10 +611,37 @@ def main():
         parser.error('--server must be a loopback HTTP test server')
     if args.repeats < 1 or args.timeout < 1:
         parser.error('--repeats and --timeout must be positive')
-    if (args.manual or args.external_agent) and (not args.environment_label or len(args.modes) != 1):
-        parser.error('--manual/--external-agent requires --environment-label and exactly one --modes value')
+    if args.capture_port != 0 and not 1024 <= args.capture_port <= 65535:
+        parser.error('--capture-port must be zero or between 1024 and 65535')
+    external_capture = args.manual or args.accessibility_manual or args.external_agent or args.external_driver
+    if external_capture and (not args.environment_label or len(args.modes) != 1):
+        parser.error('--manual/--accessibility-manual/--external-agent/--external-driver requires --environment-label and exactly one --modes value')
+    if args.accessibility_manual:
+        try:
+            accessibility_workflow(args)
+        except ValueError as error:
+            parser.error(str(error))
+    elif any((args.manual_workflow, args.input_tool_name, args.input_tool_version,
+              args.input_tool_settings, args.consent_confirmed,
+              args.isolated_test_context, args.form_fixture != 'basic')):
+        parser.error('accessibility workflow arguments require --accessibility-manual')
+    if args.form_fixture != 'basic' and args.modes != ['form']:
+        parser.error('autofill and credentials form fixtures require --modes form')
     if args.external_agent and not args.agent_label:
         parser.error('--external-agent requires --agent-label')
+    if args.external_driver:
+        if not all((args.driver_name, args.driver_version, args.driver_commit)):
+            parser.error('--external-driver requires --driver-name, --driver-version and --driver-commit')
+        if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', args.driver_name):
+            parser.error('--driver-name must be a lowercase hyphenated slug')
+        if not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', args.driver_version):
+            parser.error('--driver-version must be semantic')
+        if not re.fullmatch(r'[a-f0-9]{40}', args.driver_commit):
+            parser.error('--driver-commit must be a full lowercase Git SHA')
+    if external_capture and not args.expected_client_version:
+        parser.error('--manual/--accessibility-manual/--external-agent/--external-driver requires --expected-client-version')
+    if args.expected_client_version and not re.fullmatch(r'\d+\.\d+\.\d+', args.expected_client_version):
+        parser.error('--expected-client-version must be a semantic version such as 1.51.4')
     args.secret = os.environ.get('FCAPTCHA_VERIFY_SECRET') or os.environ.get('FCAPTCHA_SECRET')
     if not args.secret:
         parser.error('Set FCAPTCHA_SECRET (or FCAPTCHA_VERIFY_SECRET) to validate issued tokens')
@@ -462,12 +665,13 @@ def main():
         try:
             packages[package] = version(package)
         except PackageNotFoundError:
-            if not args.manual and not args.external_agent:
+            if not external_capture:
                 raise
     report = {
         'schemaVersion': 1, 'startedAt': datetime.now(timezone.utc).isoformat(),
         'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'clientSha256': hashlib.sha256((ROOT/'client/fcaptcha.js').read_bytes()).hexdigest(),
+        'expectedClientVersion': args.expected_client_version,
         'recorderSha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'platform': platform.platform(), 'server': args.server,
         'camoufoxBuild': args.browser_version, 'camoufoxConfig': args.camoufox_config,
@@ -478,13 +682,14 @@ def main():
                         'Default Camoufox fingerprints vary per launch; observations apply to these captures.'],
         'samples': [],
     }
-    if args.manual:
+    if args.manual or args.accessibility_manual:
         report['camoufoxBuild'] = None
-        report['limitations'] = [
+        report['limitations'] = ([
             'Browser configuration and manual input are operator-declared.',
             'A single-person capture is not a population false-positive estimate.',
             'Loopback proxy isolates state and removes transport fingerprinting.',
-        ]
+        ] + (['Accessibility tool, settings, consent, and test-context isolation are operator-declared.']
+             if args.accessibility_manual else []))
         report['samples'] = [manual_capture(args)]
         report['summary'] = summarize(report['samples'])
         write_json(args.out/'report.json', report)
@@ -499,6 +704,19 @@ def main():
             'One capture measures one session, not an agent population.',
         ]
         report['samples'] = [browser_internal_capture(args)]
+        report['summary'] = summarize(report['samples'])
+        write_json(args.out/'report.json', report)
+        print(f'Report: {args.out / "report.json"}', flush=True)
+        return int('error' in report['samples'][0])
+    if args.external_driver:
+        report['camoufoxBuild'] = None
+        report['limitations'] = [
+            'Browser configuration and external driver provenance are operator-declared.',
+            'The recorder does not launch, install, or inspect the external driver.',
+            'Loopback proxy isolates state and removes transport fingerprinting.',
+            'One capture measures one session, not an agent population.',
+        ]
+        report['samples'] = [external_driver_capture(args)]
         report['summary'] = summarize(report['samples'])
         write_json(args.out/'report.json', report)
         print(f'Report: {args.out / "report.json"}', flush=True)

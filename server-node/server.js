@@ -376,11 +376,11 @@ const {
   detectTouchAuthenticity,
   detectSensorEntropy,
   detectTouchKinematics,
+  detectCanvasStability,
   calculateCategoryScores,
   calculateFinalScore,
   applyDispositiveFloor,
   applyCorroborationFloor,
-  applyStealthCDPFloor,
   widgetInstance, deviceRateKey, deviceRateDetection, DEVICE_VERIFICATIONS_PER_MINUTE
 } = require('./engine');
 const { evaluateExperimental } = require('./experimental');
@@ -685,6 +685,7 @@ async function runVerification(signals, ip, siteKey, userAgent, headers = {}, ja
     ...detectSensorEntropy(signals, userAgent),
     ...detectTouchKinematics(signals)
   );
+  detections.push(...detectCanvasStability(signals));
   detections.push(...await detectFingerprint(signals, ip, siteKey));
   detections.push(...await detectRateAbuse(ip, siteKey));
 
@@ -728,8 +729,9 @@ async function runVerification(signals, ip, siteKey, userAgent, headers = {}, ja
   }
 
   // Add JA4 fingerprint check from trusted proxy headers (un-spoofable by client)
-  if (TRUSTED_JA4_HEADERS.length > 0) {
-    const ja4 = detection.readJA4FromHeaders(headers, TRUSTED_JA4_HEADERS);
+  let ja4 = null;
+  if (opts.peerTrusted === true && TRUSTED_JA4_HEADERS.length > 0) {
+    ja4 = detection.readJA4FromHeaders(headers, TRUSTED_JA4_HEADERS);
     if (ja4) {
       detections.push(...detection.checkJA4Fingerprint(ja4));
     }
@@ -751,12 +753,13 @@ async function runVerification(signals, ip, siteKey, userAgent, headers = {}, ja
   detections.push(...advancedDetections);
 
   const categoryScores = calculateCategoryScores(detections);
-  const finalScore = applyStealthCDPFloor(applyCorroborationFloor(
+  const finalScore = applyCorroborationFloor(
     applyDispositiveFloor(calculateFinalScore(categoryScores), detections),
     detections
-  ), signals);
+  );
 
-  const experimental = evaluateExperimental(signals, finalScore, detections, EXPERIMENTAL_BLOCKING_ENABLED);
+  const experimental = evaluateExperimental(
+    signals, finalScore, detections, EXPERIMENTAL_BLOCKING_ENABLED, { ja4 });
   const experimentalBlocked = EXPERIMENTAL_BLOCKING_ENABLED && experimental.wouldBlock && finalScore < 0.5;
   let recommendation;
   if (experimentalBlocked) recommendation = 'block';
@@ -980,7 +983,15 @@ app.post('/siteverify', asyncRoute(siteverifyHandler));
 
 // PoW Challenge endpoint - client fetches this on page load
 app.get('/api/pow/challenge', asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   if (req.query.siteKey != null && typeof req.query.siteKey !== 'string') throw invalidRequest();
+  if (req.query.protocolVersions != null && typeof req.query.protocolVersions !== 'string') throw invalidRequest();
+  const offeredVersions = req.query.protocolVersions == null
+    ? ['1']
+    : req.query.protocolVersions.split(',').map((value) => value.trim());
+  if (!offeredVersions.includes('1')) {
+    return res.status(400).json({ error: 'unsupported_protocol_version' });
+  }
   const ip = PROXY_TRUST.clientIP(req);
   const siteKey = await normalizeSiteKey(req.query.siteKey, ip);
 
@@ -1003,6 +1014,7 @@ app.get('/api/pow/challenge', asyncRoute(async (req, res) => {
   }
 
   res.json({
+    protocolVersion: 1,
     challengeId: challenge.id,
     prefix: challenge.prefix,
     difficulty: challenge.difficulty,
