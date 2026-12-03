@@ -15,6 +15,45 @@ reading would call major. Read the **Breaking** entries rather than the number.
 
 ## [Unreleased]
 
+### Fixed
+- Override the Nuxt development tree to `glob` 14.0.6 and `tar` 8.0.2,
+  resolving GHSA-qxr8-q827-836c (CVE-2026-137196) and
+  GHSA-25mm-r35j-6hgm (CVE-2026-140252). The newer `tar` version also includes
+  the fix for GHSA-7c32-79xj-j3jp.
+- Override the same tree to `terser` 5.51.3 so generated source maps cannot
+  disclose input `sourcesContent` through GHSA-6jpm-p5cq-9q44.
+
+## [1.53.0] — 2026-11-26
+
+### Added
+- Publish the tested `@webdecoy/fcaptcha-nuxt` module for Nuxt 4, including its
+  SSR build fixture, secret-leak check, package-content check, and release job.
+- Add runnable Django 5.2 LTS and Laravel 13 forms with fail-closed server-side
+  verification, hostname/action binding checks, and accepted, replayed, and
+  missing-token tests.
+- Document Authentik's Captcha Stage configuration using FCaptcha's paired
+  Turnstile-compatible widget and verification endpoints, including the score
+  direction caveat.
+- Add cryptographic Web Bot Auth verification to the Python server, bringing
+  signed-agent handling into parity with the Node.js and Go implementations.
+
+### Fixed
+- Bring the Go and Python detectors into strict parity for DOM content without
+  keyboard events, straight-line pointer movement, missing canvas-support
+  metadata, and the canonical known-bot reason. Missing telemetry remains
+  neutral rather than becoming automation evidence.
+
+### Documentation
+- Replace absolute AI-agent blocking claims with the measured boundary: FCaptcha
+  scores browser-automation evidence, while paired browser-internal captures
+  that overlap their human controls remain observations rather than unsafe
+  blocking rules.
+
+This release does not change score thresholds, token formats, or blocking
+policy. It does add Python Web Bot Auth verification and correct detector
+parity gaps so equivalent evidence receives equivalent treatment across the
+Go, Node.js, and Python servers.
+
 ## [1.52.0] — 2026-11-25
 
 ### Added
