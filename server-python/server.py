@@ -23,6 +23,11 @@ from collections import defaultdict, OrderedDict
 from admission import AdmissionLimiter
 from canvasstability import canvas_stability_evidence
 from identity import IDENTITY_POLICY, identity_observation
+from input_timing import INPUT_TIMING_POLICY, input_timing_observation
+from evidence_family import annotate_evidence_families
+from handoff import HANDOFF_POLICY, handoff_observation
+from pointer_provenance import POINTER_PRESS_PROVENANCE_POLICY, pointer_press_provenance_observation
+from hidden_page_input import HIDDEN_PAGE_INPUT_POLICY, hidden_page_input_observation
 
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,7 +58,7 @@ from config import signing_secret_from_env
 
 # Keep in sync with server-node/package.json on release. Enforced by
 # server-node/version.test.js, which lists every file carrying the version.
-app = FastAPI(title="FCaptcha", version="1.53.0")
+app = FastAPI(title="FCaptcha", version="1.55.0")
 
 MAX_REQUEST_BODY_BYTES = 64 * 1024
 
@@ -233,7 +238,12 @@ def log_verdict(endpoint: str, site_key: str, result: Dict) -> None:
         return
     detections = []
     for d in result.get("detections", []):
-        det = {"category": d.get("category"), "score": d.get("score"), "confidence": d.get("confidence")}
+        det = {
+            "category": d.get("category"),
+            "score": d.get("score"),
+            "confidence": d.get("confidence"),
+            "evidenceFamily": d.get("evidenceFamily"),
+        }
         if VERDICT_LOG_INCLUDE_RAW:
             det["reason"] = d.get("reason")
         detections.append(det)
@@ -357,6 +367,9 @@ class Detection:
     # behavioural view of the visitor. It still scores; it does not count
     # towards apply_corroboration_floor's agreement.
     non_corroborating: bool = False
+
+    # Stable diagnostic provenance. The production scorer does not read it.
+    evidence_family: str = "unclassified"
 
 
 # =============================================================================
@@ -1831,6 +1844,16 @@ def evaluate_experimental(signals: Dict, production_score: float, detections: Li
             "animation-consistency-v1": animation_observation(signals),
             IDENTITY_POLICY: identity_observation(signals, ja4),
             EXTERNAL_CDP_INPUT_POLICY: external_cdp_input_observation(signals),
+            INPUT_TIMING_POLICY: input_timing_observation(signals),
+            HANDOFF_POLICY: handoff_observation(signals),
+            **({POINTER_PRESS_PROVENANCE_POLICY: pointer_press_provenance_observation(signals)}
+               if isinstance(signals.get("behavioral"), dict)
+               and isinstance(signals["behavioral"].get("inputForensics"), dict)
+               and "pressProvenance" in signals["behavioral"]["inputForensics"] else {}),
+            **({HIDDEN_PAGE_INPUT_POLICY: hidden_page_input_observation(signals)}
+               if isinstance(signals.get("behavioral"), dict)
+               and isinstance(signals["behavioral"].get("inputForensics"), dict)
+               and "hiddenPageInput" in signals["behavioral"]["inputForensics"] else {}),
         },
     }
 
@@ -2229,6 +2252,7 @@ def run_verification(
                 category, d["score"], d["confidence"], d["reason"]
             ))
 
+    annotate_evidence_families(detections)
     category_scores = calculate_category_scores(detections)
     final_score = apply_corroboration_floor(
         apply_dispositive_floor(calculate_final_score(category_scores), detections),
@@ -2308,7 +2332,8 @@ def run_verification(
                 "category": d.category.value,
                 "score": d.score,
                 "confidence": d.confidence,
-                "reason": d.reason
+                "reason": d.reason,
+                "evidenceFamily": d.evidence_family,
             }
             for d in detections
         ]

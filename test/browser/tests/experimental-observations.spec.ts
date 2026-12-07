@@ -77,6 +77,11 @@ test('input collector summarizes repeated move-before-click and global key timin
         tangentialPressure: 0, getCoalescedEvents: () => [],
       });
       collector._lastPointerMove.t = performance.now() - 5;
+      collector.recordPointer({
+        type: 'pointerdown', pointerType: 'mouse', isPrimary: true, button: 0,
+        clientX: 100 + i, clientY: 200 + i, pressure: 0, tiltX: 0, tiltY: 0,
+        tangentialPressure: 0,
+      });
       collector.recordMouseDown({ clientX: 100 + i, clientY: 200 + i, button: 0 });
     }
     for (let i = 0; i < 4; i++) {
@@ -86,7 +91,7 @@ test('input collector summarizes repeated move-before-click and global key timin
     }
     const forensics = collector.analyze().inputForensics;
     session.destroy();
-    return { click: forensics.clickPrelude, key: forensics.keyTiming };
+    return { click: forensics.clickPrelude, key: forensics.keyTiming, press: forensics.pressProvenance };
   });
   expect(result.click).toMatchObject({
     version: 1, samples: 3, singleCoalescedRatio: 1,
@@ -101,4 +106,123 @@ test('input collector summarizes repeated move-before-click and global key timin
   });
   expect(result.key.holds.mean).toBeGreaterThanOrEqual(25);
   expect(result.key.holds.mean).toBeLessThan(40);
+  expect(result.press).toMatchObject({
+    version: 1, supported: true, maxPresses: 64, truncated: false,
+    mousePresses: 3, zeroPressurePresses: 3, samePointMovePresses: 3,
+  });
+  expect(result.press.distinctPressPlaces).toBeGreaterThanOrEqual(1);
+});
+
+test('press provenance excludes non-mouse input, reused approaches, and raw placement', async ({ page }) => {
+  const result = await page.evaluate(() => {
+    const session = (window as any).FCaptcha.invisible({ autoScore: false });
+    const collector = session.behavioral;
+    collector.recordPointer({
+      type: 'pointermove', pointerType: 'mouse', clientX: 40, clientY: 60,
+      movementX: 1, movementY: 1, pressure: 0, tiltX: 0, tiltY: 0,
+      tangentialPressure: 0, getCoalescedEvents: () => [{}],
+    });
+    for (let i = 0; i < 2; i++) collector.recordPointer({
+      type: 'pointerdown', pointerType: 'mouse', isPrimary: true, button: 0,
+      clientX: 40, clientY: 60, pressure: i, tiltX: 0, tiltY: 0, tangentialPressure: 0,
+    });
+    collector.recordPointer({
+      type: 'pointerdown', pointerType: 'touch', isPrimary: true, button: 0,
+      clientX: 900, clientY: 700, pressure: 0, tiltX: 0, tiltY: 0, tangentialPressure: 0,
+    });
+    const press = collector.analyze().inputForensics.pressProvenance;
+    session.destroy();
+    return { press, encoded: JSON.stringify(press) };
+  });
+  expect(result.press).toEqual({
+    version: 1, supported: true, maxPresses: 64, truncated: false,
+    mousePresses: 2, zeroPressurePresses: 1, samePointMovePresses: 1,
+    distinctPressPlaces: 1,
+  });
+  expect(result.encoded).not.toMatch(/clientX|clientY|coordinate|selector|target|40|60|900|700/);
+});
+
+test('hidden-page input separates trusted browser delivery from foreground and script events', async ({ page, context }) => {
+  await page.evaluate(() => {
+    const session = (window as any).FCaptcha.invisible({ autoScore: false });
+    (window as any).__hiddenInputSession = session;
+    const button = document.createElement('button');
+    button.id = 'hidden-input-target';
+    button.textContent = 'target';
+    document.body.appendChild(button);
+  });
+
+  // An ordinary trusted foreground action and an untrusted scripted event are
+  // controls: neither may enter the hidden-page count.
+  await page.click('#hidden-input-target');
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' })));
+
+  // Headless Chromium intentionally keeps every tab visible. Override only the
+  // read-only visibility surface; CDP still delivers a real trusted browser
+  // event, so the collector's isTrusted boundary remains under test.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+  });
+  expect(await page.evaluate(() => document.visibilityState)).toBe('hidden');
+
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 10, button: 'left', clickCount: 1 });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 10, y: 10, button: 'left', clickCount: 1 });
+
+  const result = await page.evaluate(() => {
+    const session = (window as any).__hiddenInputSession;
+    const summary = session.behavioral.analyze().inputForensics.hiddenPageInput;
+    session.destroy();
+    return { summary, encoded: JSON.stringify(summary) };
+  });
+  expect(result.summary).toMatchObject({
+    version: 1, supported: true, maxEvents: 64, truncated: false,
+    hiddenTrustedEvents: 1, hiddenTrustedPointerDowns: 1,
+    actionKinds: ['pointer'],
+  });
+  expect(result.summary.hiddenTrustedFocusedEvents).toBeGreaterThanOrEqual(0);
+  expect(result.summary.hiddenTrustedFocusedEvents).toBeLessThanOrEqual(1);
+  expect(result.encoded).not.toMatch(/key|text|clientX|clientY|coordinate|selector|target/);
+});
+
+test('action windows retain bounded actor evidence without replay content', async ({ page }) => {
+  const result = await page.evaluate(() => {
+    const session = (window as any).FCaptcha.invisible({ autoScore: false });
+    const collector = session.behavioral;
+    for (let i = 0; i < 3; i++) {
+      collector.recordPointer({
+        type: 'pointermove', pointerType: 'mouse', clientX: 20 + i, clientY: 30 + i,
+        movementX: 1, movementY: 1, pressure: 0, tiltX: 0, tiltY: 0,
+        tangentialPressure: 0, getCoalescedEvents: () => [{}, {}],
+      });
+    }
+    const moves = collector._actionWindows.pointerMoves;
+    moves[0].t -= 80;
+    moves[1].t -= 40;
+    collector.recordMouseDown({ clientX: 22, clientY: 32, button: 0 });
+
+    collector.recordPointer({
+      type: 'pointermove', pointerType: 'mouse', clientX: 300, clientY: 300,
+      movementX: 0, movementY: 0, pressure: 0, tiltX: 0, tiltY: 0,
+      tangentialPressure: 0, getCoalescedEvents: () => [],
+    });
+    collector.recordMouseDown({ clientX: 300, clientY: 300, button: 0 });
+
+    const actionWindows = collector.analyze().actionWindows;
+    session.destroy();
+    return { actionWindows, encoded: JSON.stringify(actionWindows) };
+  });
+
+  expect(result.actionWindows).toMatchObject({
+    version: 1, quantumMs: 250, maxWindows: 48, truncated: false,
+    windows: [
+      { kind: 'click', events: 1, humanEvidenceFamilies: ['pointer_path'], agentEvidenceFamilies: [] },
+      { kind: 'click', events: 1, humanEvidenceFamilies: [], agentEvidenceFamilies: ['pointer_provenance'] },
+    ],
+  });
+  expect(result.encoded.length).toBeLessThanOrEqual(8192);
+  expect(result.encoded).not.toMatch(/clientX|clientY|movementX|movementY|key|text|selector|target/);
 });

@@ -16,7 +16,9 @@
 
 **[Try the Live Demo](https://webdecoy.com/product/fcaptcha-demo/)** · [Product overview](https://webdecoy.com/product/fcaptcha/)
 
-Want to see which bots visit your whole site? [Create a free WebDecoy account](https://app.webdecoy.com/login?intent=signup). You do not need an account to self-host FCaptcha.
+**Don't want to run a server?** WebDecoy hosts FCaptcha at `fcaptcha.webdecoy.com` on every plan, Free included. [Create a free WebDecoy account](https://app.webdecoy.com/login?intent=signup&utm_source=github&utm_medium=readme&utm_campaign=fcaptcha&utm_content=hosted_top), copy your site key, add the widget and verify tokens on your server. See the [hosted setup guide](https://docs.webdecoy.com/fcaptcha/webdecoy-hosted/). The same account shows which bots visit the rest of your site.
+
+Self-hosting is free, open source and needs no account: start below.
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/WebDecoy/FCaptcha)
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template?referralCode=webdecoy&template=https://github.com/WebDecoy/FCaptcha)
@@ -176,7 +178,7 @@ is in `fcaptcha_score` there.
 
 ### Docker (recommended)
 
-A **prebuilt public image** is available at [`ghcr.io/webdecoy/fcaptcha`](https://github.com/WebDecoy/FCaptcha/pkgs/container/fcaptcha) for **Linux AMD64 and ARM64**. No GitHub login or source build is required. Use `:latest` to try the current image, or pin a release tag (for example, `:1.53.0`) or digest for reproducible deployments.
+A **prebuilt public image** is available at [`ghcr.io/webdecoy/fcaptcha`](https://github.com/WebDecoy/FCaptcha/pkgs/container/fcaptcha) for **Linux AMD64 and ARM64**. No GitHub login or source build is required. Use `:latest` to try the current image, or pin a release tag (for example, `:1.55.0`) or digest for reproducible deployments.
 
 See the [Docker guide](docker/README.md) for local startup, Compose, version pinning, and upgrades. If you already run CapRover, [install FCaptcha from One-Click Apps](docker/README.md#deploy-with-caprover). If you run Unraid, [install FCaptcha from Community Apps](https://ca.unraid.net/apps/fcaptcha-1sjnpad0cymf0h).
 
@@ -278,7 +280,7 @@ Two options, and the tradeoff is real:
 
 <!-- CDN widget: still requires a running FCaptcha API. -->
 <script
-  src="https://cdn.jsdelivr.net/npm/@webdecoy/fcaptcha-client@1.53.0/dist/fcaptcha.min.js"
+  src="https://cdn.jsdelivr.net/npm/@webdecoy/fcaptcha-client@1.55.0/dist/fcaptcha.min.js"
   integrity="sha384-…"
   crossorigin="anonymous"></script>
 ```
@@ -792,12 +794,31 @@ Both `/api/verify` and `/api/score`, and the Node scoring library, include an
 also included in verdict logs when `FCAPTCHA_LOG_VERDICTS` is enabled.
 
 `experimental.observations` contains additional versioned browser-consistency
-checks. Each reports its own `mode`, `status` (`detected`, `clear`, or `unknown`),
+checks. Each reports its own `mode` and `status` (`detected`, `clear`, `observed`,
+or `unknown`),
 and fixed detection identifiers. These observations are monitoring-only, even
 when the policy below is configured to block. They do not change either score,
 `wouldBlock`, token issuance, or challenge costs. Missing or unsupported probes
 report `unknown`; a detection is not proof of automation. Do not use these
 observations for access decisions.
+
+`pointer-press-provenance-v1` is descriptive rather than a bot verdict. After
+three eligible primary-mouse presses it reports bounded press counts and ratios
+for zero pressure, a fresh move landing at the press point, and repeated coarse
+viewport placement. Touch, pen, keyboard activation, unsupported clients,
+short samples, truncated samples, and malformed summaries remain `unknown`.
+Older clients omit the entry, which must also be interpreted as unknown.
+The collector keeps no uploaded coordinates, DOM content, selectors, targets,
+or raw paths. This observation has no blocking selector.
+
+`hidden-page-input-v1` reports when the browser delivered trusted pointer
+presses or keyboard actions while the document reported `visibilityState:
+hidden`. The page-lifecycle sample is capped at 64 actions and contains only
+counts, focus-at-delivery counts, and the coarse kinds `pointer` and
+`keyboard`. Foreground and script-dispatched events are excluded. No key,
+text, coordinate, selector, target, or page content is retained. Unsupported,
+missing, malformed, and zero-event summaries stay `unknown`; absence never
+becomes a clean-browser claim. The observation has no blocking selector.
 
 `identity-coherence-v1` compares the browser and OS claimed by the User-Agent
 with independently measured WebGL backend, font-set, JavaScript error, math,
@@ -1186,6 +1207,10 @@ The most useful contribution right now is **captured traces from real browsers
 driven by real people**. The benchmark corpus is currently scripted personas from
 a single machine, which bounds what any false-positive number from it can mean.
 `bench/corpus/captured/` takes new samples directly — see [bench/README.md](bench/README.md).
+The target browser/OS and human-control matrix is documented in
+[bench/HUMAN-CONTROL-PANEL.md](bench/HUMAN-CONTROL-PANEL.md); external permanent
+captures use the privacy-screened process in
+[bench/COMMUNITY-CONTRIBUTIONS.md](bench/COMMUNITY-CONTRIBUTIONS.md).
 
 Other open areas are listed in [CONTRIBUTING.md](CONTRIBUTING.md#what-is-most-useful-right-now),
 along with how to run the test suites and what to measure before adding a detector.

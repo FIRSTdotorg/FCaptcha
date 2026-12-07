@@ -15,6 +15,61 @@ reading would call major. Read the **Breaking** entries rather than the number.
 
 ## [Unreleased]
 
+## [1.55.0] — 2026-12-06
+
+### Added
+- Add bounded `hidden-page-input-v1` telemetry across the browser client and
+  Node.js, Go, and Python servers. It records only trusted hidden-page action
+  counts, focus-at-delivery counts, and coarse pointer/keyboard kinds. It
+  excludes foreground and synthetic DOM input and cannot affect scoring,
+  tokens, challenge cost, recommendations, or blocking.
+- Add bounded `pointer-press-provenance-v1` telemetry across the browser client
+  and Node.js, Go, and Python servers. It retains only mouse-press counts,
+  zero-pressure counts, move-to-press counts, and a coarse distinct-placement
+  count. Coordinates, targets, selectors, paths, and page content never leave
+  the browser. The result is observe-only and cannot change scoring, token
+  decisions, recommendations, challenge cost, or blocking policy.
+- Add a versioned human-control panel protocol and community schema for
+  consented calibration. It supports bounded labels for dictation, IME, pen,
+  paste, remote transport, reduced motion, and background-tab input while
+  retaining only aggregate privacy accounting. The panel records evidence; it
+  does not fabricate human captures or change production decisions.
+
+### Research
+- Add a reproducible system-font-alias harness covering three operating-system
+  families and three browser engines. The resulting portability and
+  false-positive evidence explicitly rejects the alias as a production
+  detection signal.
+
+## [1.54.1] — 2026-12-05
+
+### Added
+- Add a consented, content-free calibration lane for real human/agent control
+  changes, including declared phase ground truth and transition timing analysis.
+
+### Fixed
+- Debounce isolated contrary actor windows and require repeated or independent
+  support before reporting a human/agent handoff. This prevents one ordinary
+  human navigation click from creating an early observe-only transition.
+- Fail calibration when a reported transition occurs more than 500 ms early or
+  10 seconds late, and pair repeated directions to the nearest declared phase.
+- Update the Nuxt development override to `minimatch` 11.0.10, resolving
+  GHSA-3924-r96c-gp9w (CVE-2026-141514).
+
+## [1.54.0] — 2026-12-05
+
+### Added
+- Add a stable `evidenceFamily` to every returned detection in the Node.js, Go,
+  and Python servers. Families describe the underlying evidence provenance for
+  diagnostics and future calibration; this release does not change scoring,
+  thresholds, or recommendations.
+- Add an observe-only human/agent handoff timeline across the browser client and
+  all three servers. The client sends at most 48 quantized action summaries
+  containing action kind, count, and evidence-family support; it never sends
+  coordinates, keys, text, field names, selectors, or DOM content. Ambiguous
+  and truncated sequences remain unknown, and the observation cannot change
+  scores, recommendations, tokens, challenge cost, state, or blocking policy.
+
 ### Fixed
 - Override the Nuxt development tree to `glob` 14.0.6 and `tar` 8.0.2,
   resolving GHSA-qxr8-q827-836c (CVE-2026-137196) and
