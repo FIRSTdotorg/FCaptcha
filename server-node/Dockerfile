@@ -9,7 +9,7 @@
 # resolves the widget at ../client/fcaptcha.js relative to its own directory, so
 # keeping server-node/ and client/ as siblings means it works with no
 # configuration, exactly as it does from a checkout.
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 
 WORKDIR /app/server-node
 

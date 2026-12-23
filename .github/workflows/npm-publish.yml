@@ -12,15 +12,45 @@ name: Publish to npm
 # but "add one script tag" is the first thing anyone tries, and until this
 # existed that required standing up a server first.
 
+# Authentication is npm trusted publishing (OIDC from this workflow), so there is
+# no token to expire. Each package lists WebDecoy/FCaptcha and npm-publish.yml as
+# its trusted publisher on npmjs.com; renaming this file breaks publishing.
+
 on:
   release:
-    types: [created]
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published FCaptcha release tag
+        required: true
+        type: string
 
 jobs:
+  release-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve the published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" == v* ]]
+          tag=$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,tagName --jq 'select(.isDraft == false) | .tagName')
+          test "$tag" = "$RELEASE_TAG"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   server:
     name: "@webdecoy/fcaptcha"
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: release-tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: server-node
@@ -29,10 +59,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: "refs/tags/${{ github.event.release.tag_name }}"
+          ref: "refs/tags/${{ needs.release-tag.outputs.tag }}"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -42,20 +72,32 @@ jobs:
 
       - name: Verify release tag matches package
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.release-tag.outputs.tag }}
         run: |
           PACKAGE_VERSION=$(node -p 'require("./package.json").version')
           test "${RELEASE_TAG#v}" = "$PACKAGE_VERSION"
 
-      - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # npm checks this against the repository that published, including case.
+      - name: Set the repository URL
+        run: npm pkg set repository.url="git+https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-server
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
 
   client:
     name: "@webdecoy/fcaptcha-client"
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: release-tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: client
@@ -64,10 +106,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: "refs/tags/${{ github.event.release.tag_name }}"
+          ref: "refs/tags/${{ needs.release-tag.outputs.tag }}"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -77,7 +119,7 @@ jobs:
 
       - name: Verify release tag matches package
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.release-tag.outputs.tag }}
         run: |
           PACKAGE_VERSION=$(node -p 'require("./package.json").version')
           test "${RELEASE_TAG#v}" = "$PACKAGE_VERSION"
@@ -88,10 +130,20 @@ jobs:
       - name: Build and verify
         run: npm run build
 
-      - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # npm checks this against the repository that published, including case.
+      - name: Set the repository URL
+        run: npm pkg set repository.url="git+https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-client
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
 
       # The digest changes every release, so it belongs with the release rather
       # than pinned in a README that would rot.
@@ -104,8 +156,10 @@ jobs:
 
   react:
     name: "@webdecoy/fcaptcha-react"
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: release-tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: packages/react
@@ -114,10 +168,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: "refs/tags/${{ github.event.release.tag_name }}"
+          ref: "refs/tags/${{ needs.release-tag.outputs.tag }}"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -127,7 +181,7 @@ jobs:
 
       - name: Verify release tag matches package
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.release-tag.outputs.tag }}
         run: |
           PACKAGE_VERSION=$(node -p 'require("./package.json").version')
           test "${RELEASE_TAG#v}" = "$PACKAGE_VERSION"
@@ -138,15 +192,27 @@ jobs:
       - name: Verify package contents
         run: npm pack --dry-run
 
-      - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # npm checks this against the repository that published, including case.
+      - name: Set the repository URL
+        run: npm pkg set repository.url="git+https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-react
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
 
   nuxt:
     name: "@webdecoy/fcaptcha-nuxt"
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: release-tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: packages/nuxt
@@ -155,10 +221,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: "refs/tags/${{ github.event.release.tag_name }}"
+          ref: "refs/tags/${{ needs.release-tag.outputs.tag }}"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -168,7 +234,7 @@ jobs:
 
       - name: Verify release tag matches package
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.release-tag.outputs.tag }}
         run: |
           PACKAGE_VERSION=$(node -p 'require("./package.json").version')
           test "${RELEASE_TAG#v}" = "$PACKAGE_VERSION"
@@ -185,7 +251,43 @@ jobs:
       - name: Verify package contents
         run: npm pack --dry-run
 
+      # npm checks this against the repository that published, including case.
+      - name: Set the repository URL
+        run: npm pkg set repository.url="git+https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-nuxt
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  # The only job that can publish. It installs nothing and runs no package
+  # scripts, so a compromised dependency above never sees the npm credential.
+  publish:
+    name: "Publish ${{ matrix.package }}"
+    needs: [server, client, react, nuxt]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [server, client, react, nuxt]
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-${{ matrix.package }}
+          path: pack
+
       - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish ./pack/*.tgz --access public --ignore-scripts

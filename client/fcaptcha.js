@@ -14,7 +14,7 @@
     // Keep in sync with server-node/package.json when cutting a release; this
     // string ships to integrators. server-node/version.test.js enforces it
     // across every file that carries the version, and lists them.
-    version: '1.55.0',
+    version: '1.56.2',
     widgets: new Map(),
     serverUrl: '',
     // Site-wide language default. Per-widget `lang` still wins; leaving both
@@ -32,7 +32,7 @@
    * Bundled rather than fetched. The widget is a security control on someone
    * else's login form — a runtime request for a language pack would be another
    * origin to trust, another thing to fail closed on a flaky network, and a
-   * render delay on the critical path. Thirty-four languages of five short
+   * render delay on the critical path. Thirty-six languages of five short
    * strings costs about 3 KB before compression, which is not a trade worth
    * agonising over.
    *
@@ -64,6 +64,7 @@
     he:      ['אני לא רובוט', 'מאמת…', 'אומת', 'האימות נכשל', 'האימות נכשל. נסו שוב.'],
     fa:      ['من ربات نیستم', 'در حال تأیید…', 'تأیید شد', 'تأیید ناموفق بود', 'تأیید ناموفق بود. لطفاً دوباره تلاش کنید.'],
     hi:      ['मैं रोबोट नहीं हूँ', 'सत्यापित किया जा रहा है…', 'सत्यापित', 'सत्यापन विफल', 'सत्यापन विफल। कृपया पुनः प्रयास करें।'],
+    bn:      ['আমি রোবট নই', 'যাচাই করা হচ্ছে…', 'যাচাই হয়েছে', 'যাচাই ব্যর্থ হয়েছে', 'যাচাই ব্যর্থ হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'],
     id:      ['Saya bukan robot', 'Memverifikasi…', 'Terverifikasi', 'Verifikasi gagal', 'Verifikasi gagal. Silakan coba lagi.'],
     ms:      ['Saya bukan robot', 'Mengesahkan…', 'Disahkan', 'Pengesahan gagal', 'Pengesahan gagal. Sila cuba lagi.'],
     th:      ['ฉันไม่ใช่โปรแกรมอัตโนมัติ', 'กำลังยืนยัน…', 'ยืนยันแล้ว', 'การยืนยันล้มเหลว', 'การยืนยันล้มเหลว โปรดลองอีกครั้ง'],

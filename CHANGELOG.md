@@ -15,6 +15,46 @@ reading would call major. Read the **Breaking** entries rather than the number.
 
 ## [Unreleased]
 
+## [1.56.2] — 2026-12-22
+
+### Security
+
+- **Go server:** `web-bot-auth` 0.5.3 refuses a Web Bot Auth signature that
+  covers the same component twice or more than 32 components, and a request
+  with more than 4 such signatures. Repeated components could make a small
+  request use a large amount of memory before any key was checked.
+
+## [1.56.1] — 2026-12-22
+
+### Security
+
+- **Go server:** `web-bot-auth` 0.5.2 rejects RSA keys over 8192 bits and
+  directories with more than 128 keys when verifying a Web Bot Auth signature.
+  The signer chooses the key, so an oversized one could make each check
+  expensive.
+
+## [1.56.0] — 2026-12-21
+
+### Added
+
+- **Personal Agent Protocol (Poppy) verification** in all three servers. A
+  request carrying a `Poppy-Session` from a trusted agent (Meta's Muse) is
+  verified: the delegation is checked against the agent's published keys,
+  and the session against this request's method, URL and time. A verified
+  session is a `declared_ai` detection marked `verified` and `delegated` (the
+  agent acts for a user; the user is never identified). A forged session
+  from a trusted agent is a contributory `bot` signal, like a forged Web Bot
+  Auth signature. A session that can't be judged is only an identification.
+  When either protocol verifies, the other's failure is not scored.
+  Trust is curated: the `client_id` a request names is never fetched.
+
+- Added a Bengali translation for the browser widget.
+- Added Debian packaging for the Go server.
+
+### Changed
+
+- Updated the Go toolchain, container base images and Python server dependencies.
+
 ## [1.55.0] — 2026-12-06
 
 ### Added

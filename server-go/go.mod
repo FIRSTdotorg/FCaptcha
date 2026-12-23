@@ -1,6 +1,6 @@
 module github.com/WebDecoy/FCaptcha/server-go
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/go-chi/chi/v5 v5.5.0
@@ -10,9 +10,9 @@ require (
 require github.com/hashicorp/golang-lru/v2 v2.0.7
 
 require (
-	github.com/WebDecoy/web-bot-auth v0.5.1
+	github.com/WebDecoy/web-bot-auth v0.5.3
 	github.com/alicebob/miniredis/v2 v2.41.0
-	github.com/redis/go-redis/v9 v9.24.0
+	github.com/redis/go-redis/v9 v9.24.1
 )
 
 require (
